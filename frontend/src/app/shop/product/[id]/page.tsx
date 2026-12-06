@@ -107,12 +107,13 @@ export default function ProductDetailPage() {
   const price = Number(product.base_price) + Number(priceAdjust);
   const comparePrice = Number(product.compare_price) || 0;
   const discountPct = comparePrice > price ? Math.round(((comparePrice - price) / comparePrice) * 100) : 0;
-  const allVariantsChosen = variantGroups.every((g) => selectedOptions[g.id]);
-  // With every option chosen, stock is the lowest chosen option's stock; otherwise product-level
-  const stock = variantGroups.length > 0 && allVariantsChosen
-    ? Math.min(...variantGroups.map((g) => g.options.find((o) => o.id === selectedOptions[g.id])?.stock_adjust ?? Infinity))
-    : Number(product.stock);
-  const inStock = stock > 0;
+  // Groups the shopper must answer here: every variant group, and required single-pick choices. Multi-pick and
+  // text choices (toppings, a cake message) come with the next stage and are not asked yet.
+  const askedGroups = variantGroups.filter((g) => (g.kind ?? "variant") === "variant" || (g.selection ?? "single") === "single" && g.required !== false);
+  const allVariantsChosen = askedGroups.every((g) => selectedOptions[g.id]);
+  const stockView = availability(product, variantGroups, selectedOptions, allVariantsChosen);
+  const stock = stockView.stock;
+  const inStock = stockView.inStock;
   const hearted = wish.hasProduct(product.id);
 
   // Distance from the customer's location to the shop pin (straight line, like the backend)
@@ -125,14 +126,14 @@ export default function ProductDetailPage() {
   async function handleAddToCart(): Promise<boolean> {
     if (!product) return false;
     if (!user) { setShowLogin(true); return false; }
-    const missing = variantGroups.filter((g) => !selectedOptions[g.id]);
+    const missing = askedGroups.filter((g) => !selectedOptions[g.id]);
     if (missing.length) {
       setShowMissing(true);
       setNotice({ text: `Please choose ${missing.map((g) => g.group_name.toLowerCase()).join(" & ")} to add to cart`, tone: "error" });
       document.getElementById(`variant-${missing[0].id}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
       return false;
     }
-    const variantsPayload = variantGroups.map((g) => {
+    const variantsPayload = variantGroups.filter((g) => selectedOptions[g.id]).map((g) => {
       const optId = selectedOptions[g.id];
       const opt = g.options.find((o) => o.id === optId)!;
       return { variant_id: g.id, option_id: optId, group_name: g.group_name, label: opt.label };
@@ -244,14 +245,18 @@ export default function ProductDetailPage() {
           {(product.review_count ?? 0) > 0
             ? <Pill variant="gold"><Icon name="star" size={12} filled />{Number(product.rating_avg || 0).toFixed(1)} · {product.review_count}</Pill>
             : <Pill variant="neutral"><Icon name="star" size={12} />New</Pill>}
-          {inStock
-            ? <Pill variant="positive">{stock <= 5 ? `Only ${stock} left` : "In stock"}</Pill>
-            : <Pill variant="mango">Out of stock</Pill>}
+          {stockView.made
+            ? <Pill variant={inStock ? "positive" : "mango"}>{stockView.label}</Pill>
+            : inStock
+              ? <Pill variant="positive">{stock <= 5 ? `Only ${stock} left` : "In stock"}</Pill>
+              : <Pill variant="mango">Out of stock</Pill>}
+          {stockView.made && stockView.notice && <Pill variant="neutral">{stockView.notice}</Pill>}
           {product.category_name && <Pill variant="neutral">{product.category_name}</Pill>}
         </div>
 
-        {variantGroups.map((g) => (
-          <VariantPicker key={g.id} group={g} selected={selectedOptions[g.id]} missing={showMissing && !selectedOptions[g.id]} onPick={(opt) => pick(g.id, opt)} />
+        {variantGroups.filter((g) => (g.kind ?? "variant") === "variant" || (g.selection ?? "single") === "single").map((g) => (
+          <VariantPicker key={g.id} group={g} selected={selectedOptions[g.id]} missing={showMissing && !selectedOptions[g.id]}
+            soldOut={(optId) => optionSoldOut(product, variantGroups, selectedOptions, g, optId)} onPick={(opt) => pick(g.id, opt)} />
         ))}
 
         {/* Shop strip */}
@@ -376,12 +381,65 @@ function GlassButton({ label, onClick, children }: { label: string; onClick: () 
   );
 }
 
+type StockView = { stock: number; inStock: boolean; made: boolean; label: string; notice?: string };
+
+/** "Order 24 hours ahead" for a made-to-order product's preparation time */
+function aheadText(minutes?: number | null): string | undefined {
+  if (!minutes) return undefined;
+  if (minutes % 1440 === 0) return `Order ${minutes / 1440} day${minutes === 1440 ? "" : "s"} ahead`;
+  if (minutes % 60 === 0) return `Order ${minutes / 60} hour${minutes === 60 ? "" : "s"} ahead`;
+  return `Order ${minutes} min ahead`;
+}
+
+const isVariant = (g: VariantGroup) => (g.kind ?? "variant") === "variant";
+
+/** The SKU stock of a combination (migration 043). Before it, the old per-option stock is used. */
+function availability(product: Product, groups: VariantGroup[], picked: Record<number, number>, allChosen: boolean): StockView {
+  if (product.stock_mode === "made_to_order") {
+    const today = new Date(Date.now() + 7 * 3600_000).toISOString().slice(0, 10);   // Cambodia date
+    const soldOutToday = !!product.sold_out_until && product.sold_out_until.slice(0, 10) >= today;
+    const limit = product.daily_limit ?? null;
+    const left = limit != null ? Math.max(limit - (product.sold_today ?? 0), 0) : Infinity;
+    const notice = aheadText(product.lead_time_minutes);
+    if (soldOutToday) return { stock: 0, inStock: false, made: true, label: "Sold out today", notice };
+    if (left <= 0) return { stock: 0, inStock: false, made: true, label: "Fully booked today", notice };
+    return { stock: Number.isFinite(left) ? left : 99, inStock: true, made: true, label: "Made to order", notice };
+  }
+  if (product.stock_mode === "stocked" && product.skus) {
+    const variants = groups.filter(isVariant);
+    if (variants.length > 0 && allChosen) {
+      const want = variants.map((g) => picked[g.id]).sort((a, b) => a - b).join(",");
+      const sku = product.skus.find((s) => s.status === "active" && [...s.option_ids].sort((a, b) => a - b).join(",") === want);
+      const stock = sku ? sku.stock : 0;
+      return { stock, inStock: stock > 0, made: false, label: "" };
+    }
+    const total = product.skus.filter((s) => s.status === "active").reduce((n, s) => n + s.stock, 0);
+    return { stock: total, inStock: total > 0, made: false, label: "" };
+  }
+  // Before migration 043: the lowest chosen option's stock, else the product's
+  const stock = groups.length > 0 && allChosen
+    ? Math.min(...groups.map((g) => g.options.find((o) => o.id === picked[g.id])?.stock_adjust ?? Infinity))
+    : Number(product.stock);
+  return { stock, inStock: stock > 0, made: false, label: "" };
+}
+
+/** Is this option sold out given what is already picked in the other variant groups? Choices never are. */
+function optionSoldOut(product: Product, groups: VariantGroup[], picked: Record<number, number>, group: VariantGroup, optionId: number): boolean {
+  if (product.stock_mode === "made_to_order") return false;
+  if (product.stock_mode === "stocked" && product.skus) {
+    if (!isVariant(group)) return false;
+    const others = groups.filter((g) => isVariant(g) && g.id !== group.id && picked[g.id]).map((g) => picked[g.id]);
+    return !product.skus.some((s) => s.status === "active" && s.stock > 0 && s.option_ids.includes(optionId) && others.every((o) => s.option_ids.includes(o)));
+  }
+  return (group.options.find((o) => o.id === optionId)?.stock_adjust || 0) <= 0;
+}
+
 /**
  * Option picker on a navy panel (Byme24): options are blue chips with a subtle border,
  * the chosen one turns gold with a check. Red appears only after the shopper tries to
  * add to cart without choosing (`missing`), as a thin border and one line of text.
  */
-function VariantPicker({ group, selected, missing, onPick }: { group: VariantGroup; selected?: number; missing?: boolean; onPick: (optionId: number) => void }) {
+function VariantPicker({ group, selected, missing, soldOut, onPick }: { group: VariantGroup; selected?: number; missing?: boolean; soldOut: (optionId: number) => boolean; onPick: (optionId: number) => void }) {
   const isColor = group.type === "color";
   const chosen = group.options.find((o) => o.id === selected);
   return (
@@ -396,11 +454,12 @@ function VariantPicker({ group, selected, missing, onPick }: { group: VariantGro
       <div className={`flex flex-wrap ${isColor ? "gap-2.5" : "gap-2"}`}>
         {group.options.map((opt) => {
           const on = selected === opt.id;
-          const oos = (opt.stock_adjust || 0) <= 0;
+          const paused = opt.status === "paused";
+          const oos = paused || soldOut(opt.id);
           if (isColor) {
             return (
               <button key={opt.id} type="button" disabled={oos} onClick={() => onPick(opt.id)}
-                aria-label={`${opt.label}${oos ? " (out of stock)" : ""}`} aria-pressed={on}
+                aria-label={`${opt.label}${paused ? " (not available)" : oos ? " (sold out)" : ""}`} aria-pressed={on}
                 className={`fos-press relative h-9 w-9 rounded-full ring-offset-2 ring-offset-[#081D3C] ${on ? "ring-2 ring-gold-400" : "ring-1 ring-white/20"} ${oos ? "opacity-35" : ""}`}
                 style={{ background: opt.hex_color || "#ccc" }}>
                 {oos && <span className="absolute left-1/2 top-1/2 h-px w-8 -translate-x-1/2 -translate-y-1/2 rotate-45 bg-white/70" />}
