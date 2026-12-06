@@ -22,7 +22,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api } from "@/lib/api";
 import { Menu } from "@/components/admin/OptionMenu";
-import { REASONS, errText, type SkuRow, type StockGroup } from "@/lib/stock";
+import { REASONS, RESERVED_HINT, errText, skuState, type SkuRow, type StockGroup } from "@/lib/stock";
 
 interface Props {
   productId: number;
@@ -90,7 +90,11 @@ function useEditor({ productId, groups, skus, threshold, productName, onChanged 
   /** What the number will be once saved */
   const after = (s: SkuRow) => (mode === "receive" ? s.stock + (add[s.id] ?? 0) : typed(s) ?? s.stock);
   const isChanged = (s: SkuRow) => (mode === "receive" ? (add[s.id] ?? 0) > 0 : setChanges.includes(s));
-  const color = (n: number) => (n === 0 ? "var(--danger)" : n <= threshold ? "var(--warning, #f59e0b)" : "var(--text)");
+  /** The state of an item: the server's for the saved number, computed for a number being typed */
+  const stateOf = (s: SkuRow, n: number = s.stock) => skuState(s, threshold, n);
+  const colorOf = (st: "in" | "low" | "out") => (st === "out" ? "var(--danger)" : st === "low" ? "var(--warning, #f59e0b)" : "var(--text)");
+  const color = (s: SkuRow, n: number = s.stock) => colorOf(stateOf(s, n));
+  const reservedOf = (s: SkuRow) => s.reserved_quantity ?? 0;
 
   function setMode(m: Mode) { if (pending > 0) return; setModeState(m); setResult(null); }
   function bump(s: SkuRow, d: number) {
@@ -150,7 +154,7 @@ function useEditor({ productId, groups, skus, threshold, productName, onChanged 
     }
   }
 
-  return { mode, setMode, live, optionOf, labelOf, notSold, typed, after, isChanged, color, bump, type, addTo, discard, pause, save,
+  return { mode, setMode, live, optionOf, labelOf, notSold, typed, after, isChanged, color, stateOf, reservedOf, bump, type, addTo, discard, pause, save,
     pending, addTotal, add, draft, reason, setReason, note, setNote, saving, result, flashed, threshold, groups };
 }
 type Editor = ReturnType<typeof useEditor>;
@@ -159,7 +163,7 @@ type Editor = ReturnType<typeof useEditor>;
 //  One number: [-] 12 [+]  (in receive mode: "has 12" and an empty "+" box)
 // ═══════════════════════════════════════════════════════════════
 
-function Qty({ s, ed, size = "sm", cell }: { s: SkuRow; ed: Editor; size?: "sm" | "lg"; cell?: string }) {
+function Qty({ s, ed, size = "sm", cell, reservedNote = true }: { s: SkuRow; ed: Editor; size?: "sm" | "lg"; cell?: string; reservedNote?: boolean }) {
   const receive = ed.mode === "receive";
   const changed = ed.isChanged(s);
   const n = ed.after(s);
@@ -170,17 +174,20 @@ function Qty({ s, ed, size = "sm", cell }: { s: SkuRow; ed: Editor; size?: "sm" 
     <button type="button" tabIndex={-1} aria-label={`${aria} ${ed.labelOf(s)}`} onClick={() => ed.bump(s, d)} className="sg-step"
       style={{ width: lg ? 40 : 17, height: h, border: "1px solid var(--border)", background: "var(--bg-secondary)", color: "var(--text-muted)", fontSize: lg ? 20 : 12, fontWeight: 700, lineHeight: 1, padding: 0, cursor: "pointer", borderRadius: d < 0 ? "7px 0 0 7px" : "0 7px 7px 0" }}>{label}</button>
   );
-  const bg = changed ? "#fef9c3" : receive ? "var(--bg-card)" : s.stock === 0 ? "#fef2f2" : s.stock <= ed.threshold ? "#fffbeb" : "var(--bg-card)";
+  const st = ed.stateOf(s, n);
+  const bg = changed ? "#fef9c3" : receive ? "var(--bg-card)" : st === "out" ? "#fef2f2" : st === "low" ? "#fffbeb" : "var(--bg-card)";
+  const held = ed.reservedOf(s);
   return (
     <div className={ed.flashed.has(s.id) ? "sg-flash" : undefined} style={{ display: "inline-flex", flexDirection: "column", alignItems: "center", gap: 2 }}>
-      {receive && <span style={{ fontSize: lg ? 12 : 10, color: ed.color(s.stock), fontWeight: 600 }}>{s.stock === 0 ? "sold out" : `has ${s.stock}`}</span>}
+      {receive && <span style={{ fontSize: lg ? 12 : 10, color: ed.color(s), fontWeight: 600 }}>{s.stock === 0 ? "sold out" : `has ${s.stock}`}</span>}
       <div style={{ display: "inline-flex" }}>
         {stepBtn("−", -1, "One less of")}
         <input type="text" inputMode="numeric" pattern="[0-9]*" data-cell={cell} aria-label={receive ? `Add to ${ed.labelOf(s)}` : `Stock ${ed.labelOf(s)}`}
           placeholder={receive ? "+" : undefined} value={shown} onChange={e => ed.type(s, e.target.value)} onFocus={e => e.target.select()}
-          style={{ width: lg ? 64 : 38, height: h, textAlign: "center", fontWeight: 700, fontSize: lg ? 17 : 13, border: `1px solid ${changed ? "var(--accent, #103562)" : "var(--border)"}`, borderLeft: 0, borderRight: 0, background: bg, color: receive ? (changed ? "var(--success)" : "var(--text)") : ed.color(n), padding: 0, borderRadius: 0 }} />
+          style={{ width: lg ? 64 : 38, height: h, textAlign: "center", fontWeight: 700, fontSize: lg ? 17 : 13, border: `1px solid ${changed ? "var(--accent, #103562)" : "var(--border)"}`, borderLeft: 0, borderRight: 0, background: bg, color: receive ? (changed ? "var(--success)" : "var(--text)") : ed.color(s, n), padding: 0, borderRadius: 0 }} />
         {stepBtn("+", 1, "One more of")}
       </div>
+      {reservedNote && held > 0 && <span data-testid="reserved-note" title={RESERVED_HINT} style={{ fontSize: lg ? 11 : 10, color: "var(--text-muted)", whiteSpace: "nowrap" }}>{held} reserved</span>}
     </div>
   );
 }
@@ -206,10 +213,10 @@ export function StockGrid(props: Props) {
       <Shell root={root} head={head} ed={ed}>
         {!s ? <p style={muted}>Nothing to count yet. Save the product first.</p> : (
           <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-            <span style={{ fontWeight: 600, fontSize: 13 }}>In stock</span>
+            <span style={{ fontWeight: 600, fontSize: 13 }}>Available</span>
             <Qty s={s} ed={ed} size="lg" cell="0-0" />
-            {s.stock === 0 && !ed.isChanged(s) && <span style={{ color: "var(--danger)", fontWeight: 600, fontSize: 12 }}>Sold out</span>}
-            {s.stock > 0 && s.stock <= ed.threshold && !ed.isChanged(s) && <span style={{ color: "var(--warning, #f59e0b)", fontWeight: 600, fontSize: 12 }}>Low stock</span>}
+            {ed.stateOf(s) === "out" && !ed.isChanged(s) && <span style={{ color: "var(--danger)", fontWeight: 600, fontSize: 12 }}>Sold out</span>}
+            {ed.stateOf(s) === "low" && !ed.isChanged(s) && <span style={{ color: "var(--warning, #f59e0b)", fontWeight: 600, fontSize: 12 }}>Low stock</span>}
           </div>
         )}
         {ed.mode === "receive" && s && <BulkAdd ed={ed} scopes={[]} />}
@@ -323,13 +330,14 @@ function ListRow({ s, ed, label, cell, border, size = "sm" }: { s: SkuRow; ed: E
     <div data-testid="list-row" style={{ display: "flex", alignItems: "center", gap: 10, padding: size === "lg" ? "10px 12px" : "6px 12px", borderTop: border ? "1px solid var(--border)" : 0, opacity: off ? 0.6 : 1 }}>
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ fontWeight: 600, fontSize: size === "lg" ? 15 : 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{label}</div>
-        {!off && ed.mode !== "receive" && s.stock === 0 && <div style={{ fontSize: 11, color: "var(--danger)", fontWeight: 600 }}>Sold out</div>}
-        {!off && ed.mode !== "receive" && s.stock > 0 && s.stock <= ed.threshold && <div style={{ fontSize: 11, color: "var(--warning, #f59e0b)", fontWeight: 600 }}>Low stock</div>}
+        {!off && ed.mode !== "receive" && ed.stateOf(s) === "out" && <div style={{ fontSize: 11, color: "var(--danger)", fontWeight: 600 }}>Sold out</div>}
+        {!off && ed.mode !== "receive" && ed.stateOf(s) === "low" && <div style={{ fontSize: 11, color: "var(--warning, #f59e0b)", fontWeight: 600 }}>Low stock</div>}
+        {!off && ed.reservedOf(s) > 0 && <div data-testid="reserved-note" title={RESERVED_HINT} style={{ fontSize: 11, color: "var(--text-muted)" }}>{ed.reservedOf(s)} reserved</div>}
         {off && <div style={{ fontSize: 11, color: "var(--text-muted)" }}>Not sold</div>}
       </div>
       {off
         ? (s.status === "paused" && <button type="button" className="btn-outline" style={{ fontSize: 12 }} onClick={() => ed.pause(s, "active")}>Sell again</button>)
-        : <Qty s={s} ed={ed} size={size} cell={cell} />}
+        : <Qty s={s} ed={ed} size={size} cell={cell} reservedNote={false} />}
       {!off && (
         <Menu label={`Actions for ${ed.labelOf(s)}`} style={{ fontSize: 16, padding: "2px 6px" }} items={[{ label: "Stop selling this combination", hint: "Keeps its stock", onSelect: () => ed.pause(s, "paused") }]} />
       )}
@@ -409,7 +417,7 @@ function Matrix({ ed, root }: { ed: Editor; root: React.RefObject<HTMLDivElement
           </tbody>
         </table>
       </div>
-      <p style={{ ...muted, marginTop: 6 }}>{receive ? "Type how many arrived in each box (or tap +). Nothing is saved until you press the button below." : `Red: sold out. Orange: ${ed.threshold} or fewer left. A dash: not sold.`}</p>
+      <p style={{ ...muted, marginTop: 6 }}>{receive ? "Type how many arrived in each box (or tap +). Nothing is saved until you press the button below." : `Red: sold out. Orange: low (${ed.threshold} or fewer by default). A dash: not sold. Small grey numbers are reserved: ${RESERVED_HINT.toLowerCase()}.`}</p>
     </>
   );
 }
@@ -438,7 +446,9 @@ function TableView({ ed }: { ed: Editor }) {
         <table className="admin-table" style={{ fontSize: 12 }}>
           <thead><tr>
             {ed.groups.map(g => <th key={g.id} style={sticky}>{g.name}</th>)}
-            <th style={{ ...sticky, width: 110 }}>{ed.mode === "receive" ? "Add" : "In stock"}</th>
+            <th style={{ ...sticky, width: 110 }}>{ed.mode === "receive" ? "Add" : "Available"}</th>
+            <th style={sticky} title={RESERVED_HINT}>Reserved</th>
+            <th style={sticky}>Low-stock warning</th>
             <th style={sticky}>Status</th><th style={{ ...sticky, width: 36 }} />
           </tr></thead>
           <tbody>
@@ -447,15 +457,17 @@ function TableView({ ed }: { ed: Editor }) {
               return (
                 <tr key={s.id} data-testid="sku-row" style={{ opacity: off ? 0.6 : 1 }}>
                   {ed.groups.map(g => <td key={g.id} style={{ fontWeight: 600 }}>{ed.optionOf(g, s)?.label ?? "—"}</td>)}
-                  <td>{off ? <span style={dash}>—</span> : <Qty s={s} ed={ed} cell={`${i + 1}-0`} />}</td>
-                  <td>{off ? <span className="badge badge-pending">Not sold</span> : s.stock === 0 ? <span className="badge badge-cancelled">Sold out</span> : s.stock <= ed.threshold ? <span className="badge badge-pending">Low</span> : <span className="badge badge-delivered">On sale</span>}</td>
+                  <td>{off ? <span style={dash}>—</span> : <Qty s={s} ed={ed} cell={`${i + 1}-0`} reservedNote={false} />}</td>
+                  <td data-testid="reserved-cell" style={{ color: ed.reservedOf(s) > 0 ? "var(--text)" : "var(--text-muted)" }} title={RESERVED_HINT}>{off ? "—" : ed.reservedOf(s)}</td>
+                  <td style={{ color: "var(--text-muted)" }}>{(() => { const lvl = s.effective_low_stock_threshold ?? ed.threshold; return lvl > 0 ? `at ${lvl} or fewer${s.low_stock_threshold != null ? " (own)" : ""}` : "off"; })()}</td>
+                  <td>{off ? <span className="badge badge-pending">Not sold</span> : ed.stateOf(s) === "out" ? <span className="badge badge-cancelled">Sold out</span> : ed.stateOf(s) === "low" ? <span className="badge badge-pending">Low</span> : <span className="badge badge-delivered">On sale</span>}</td>
                   <td><Menu label={`Actions for ${ed.labelOf(s)}`} items={[s.status === "paused"
                     ? { label: "Sell this combination again", onSelect: () => ed.pause(s, "active") }
                     : { label: "Stop selling this combination", hint: "Keeps its stock", onSelect: () => ed.pause(s, "paused") }]} /></td>
                 </tr>
               );
             })}
-            {rows.length === 0 && <tr><td colSpan={ed.groups.length + 3} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>No combinations{filter ? " match" : " yet. Add options and save the product"}.</td></tr>}
+            {rows.length === 0 && <tr><td colSpan={ed.groups.length + 5} style={{ textAlign: "center", color: "var(--text-muted)", padding: 14 }}>No combinations{filter ? " match" : " yet. Add options and save the product"}.</td></tr>}
           </tbody>
         </table>
       </div>
@@ -485,7 +497,7 @@ function PhoneView({ ed }: { ed: Editor }) {
   const flagsFor = (g: StockGroup, optId: number) => {
     const others = chipGroups.filter(c => c.id !== g.id && picked[c.id]).map(c => picked[c.id]);
     const skus = ed.live.filter(s => !ed.notSold(s) && s.option_ids.includes(optId) && others.every(o => s.option_ids.includes(o)));
-    return { out: skus.filter(s => s.stock === 0).length, low: skus.filter(s => s.stock > 0 && s.stock <= ed.threshold).length };
+    return { out: skus.filter(s => ed.stateOf(s) === "out").length, low: skus.filter(s => ed.stateOf(s) === "low").length };
   };
 
   // Default: the first value of each chip group

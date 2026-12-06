@@ -8,6 +8,7 @@ import type { Product, Category, Merchant, AdminUser, AttributeTemplate, Attribu
 import { VariantsEditor, type VariantGroup, type ShopKind } from "@/components/admin/VariantsEditor";
 import { DetailsEditor } from "@/components/admin/DetailsEditor";
 import { InventoryPanel, AdvancedPanel } from "@/components/admin/StockPanel";
+import { StockCell } from "@/components/admin/StockCell";
 import { errText } from "@/lib/stock";
 import { EmojiPicker } from "@/components/admin/EmojiPicker";
 import { completeness, filled } from "@/lib/attributes";
@@ -209,12 +210,12 @@ export default function ProductsPage() {
     } catch { /* keep what is shown */ }
   }
 
-  async function openEdit(p: Product) {
+  async function openEdit(p: Product, startTab: "details" | "inventory" = "details") {
     setEditId(p.id); setForm({ name: p.name, description: p.description || "", base_price: p.base_price, compare_price: p.compare_price || 0, stock: p.stock, sku: p.sku || "", icon_emoji: p.icon_emoji || "", delivery_days: p.delivery_days || 3, category_id: p.category_id || 0, merchant_id: p.merchant_id, is_active: p.is_active, is_featured: p.is_featured || false });
     setPreviews(p.primary_image ? [p.primary_image] : []); setFiles([]); setVariants([]);
     setSkus([]); setWriteOff(false); setOrigStock(p.stock); setPanelKey(k => k + 1);
     setDetails({ templateId: p.attribute_template_id || 0, values: { ...(p.attributes || {}) }, hadTemplate: !!p.attribute_template_id });
-    setTab("details"); setSnapshot(null);
+    setTab(startTab); setSnapshot(null);
     setModal(true);
 
     // Fetch full product with variants
@@ -302,7 +303,7 @@ export default function ProductsPage() {
   const madeToOrder = stockReady && stockMode === "made_to_order";
   // Before migration 043 the single stock number is always shown, as it has always been
   const plainStock = !stockReady || (!madeToOrder && !hasVariantGroups);
-  const stats = { total: products.length, active: products.filter(p => p.is_active).length, oos: products.filter(p => p.stock_mode !== "made_to_order" && p.stock === 0).length, featured: products.filter(p => p.is_featured).length };
+  const stats = { total: products.length, active: products.filter(p => p.is_active).length, oos: products.filter(p => (p.stock_state ? p.stock_state === "out" : p.stock_mode !== "made_to_order" && p.stock === 0)).length, featured: products.filter(p => p.is_featured).length };
 
   return (
     <div>
@@ -375,7 +376,9 @@ export default function ProductsPage() {
                   )}
                   <td>{p.category_name || "—"}</td>
                   <td><span style={{ fontWeight: 600, fontFamily: "monospace" }}>${p.base_price}</span>{p.compare_price && p.compare_price > p.base_price && <span style={{ fontSize: 11, textDecoration: "line-through", color: "var(--text-muted)", marginLeft: 4 }}>${p.compare_price}</span>}</td>
-                  <td style={p.stock_mode === "made_to_order" ? { color: "var(--text-muted)", fontSize: 12 } : { color: p.stock === 0 ? "var(--danger)" : p.stock < 5 ? "var(--warning)" : "var(--text)", fontWeight: p.stock < 5 ? 600 : 400 }}>{p.stock_mode === "made_to_order" ? "Made to order" : p.stock}</td>
+                  {p.stock_state
+                    ? <td><StockCell product={p} onOpenStock={q => openEdit(q, "inventory")} /></td>
+                    : <td style={p.stock_mode === "made_to_order" ? { color: "var(--text-muted)", fontSize: 12 } : { color: p.stock === 0 ? "var(--danger)" : p.stock < 5 ? "var(--warning)" : "var(--text)", fontWeight: p.stock < 5 ? 600 : 400 }}>{p.stock_mode === "made_to_order" ? "Made to order" : p.stock}</td>}
                   {allTemplates.length > 0 && <td><DetailsBadge template={p.attribute_template_id ? templateById.get(p.attribute_template_id) : undefined} values={p.attributes} /></td>}
                   <td><div onClick={() => toggleActive(p)} style={{ width: 40, height: 22, borderRadius: 11, background: p.is_active ? "var(--success)" : "#d1d5db", cursor: "pointer", position: "relative", transition: "background 0.2s" }}><div style={{ width: 18, height: 18, borderRadius: "50%", background: "#fff", position: "absolute", top: 2, left: p.is_active ? 20 : 2, transition: "left 0.2s" }} /></div></td>
                   <td><div style={{ display: "flex", gap: 4 }}><button onClick={() => openEdit(p)} title="Edit" aria-label="Edit" style={{ background: "none", border: "none", cursor: "pointer", color: "var(--accent, #103562)", padding: 4 }}><EditIcon size={18} /></button><button onClick={async () => flash((await copyLink(productLink(p.id))) ? "Telegram link copied: share it in your channel or chats" : productLink(p.id), true)} title="Copy Telegram link" aria-label={`Copy Telegram link to ${p.name}`} data-testid={`link-${p.id}`} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--accent, #103562)", padding: 4, fontSize: 15 }}>🔗</button>{can("products.delete") && <button onClick={() => deleteProduct(p.id)} title="Delete" aria-label="Delete" style={{ background: "none", border: "none", cursor: "pointer", color: "#EF4444", padding: 4 }}><DeleteIcon size={18} /></button>}</div></td>

@@ -76,7 +76,9 @@ export function InventoryPanel({ productId, onChanged, onOpenAdvanced }: Props) 
   if (!view) return <p style={{ fontSize: 12, color: error ? "var(--danger)" : "var(--text-muted)" }}>{error || "Loading stock…"}</p>;
   const mto = view.stock_mode === "made_to_order";
   const live = view.skus.filter(s => s.status !== "retired");
-  const inStock = live.filter(s => s.status === "active").reduce((n, s) => n + s.stock, 0);
+  const activeSkus = live.filter(s => s.status === "active");
+  const inStock = view.available_quantity ?? activeSkus.reduce((n, s) => n + s.stock, 0);
+  const held = view.reserved_quantity ?? activeSkus.reduce((n, s) => n + (s.reserved_quantity ?? 0), 0);
   const flash = (m: string) => { setMsg(m); setTimeout(() => setMsg(null), 2500); };
 
   async function toggleSoldOut() {
@@ -90,7 +92,7 @@ export function InventoryPanel({ productId, onChanged, onOpenAdvanced }: Props) 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
           <p style={{ fontSize: 14, fontWeight: 700, color: "var(--text)" }}>{mto ? "Made to order" : "Stock"}</p>
-          {!mto && <p style={{ fontSize: 12, color: "var(--text-muted)" }}>{`${inStock} in stock${live.length > 1 ? ` across ${live.length} combinations` : ""}.`}</p>}
+          {!mto && <p style={{ fontSize: 12, color: "var(--text-muted)" }}>{`${inStock} available${held > 0 ? ` · ${held} reserved` : ""}${live.length > 1 ? ` across ${live.length} combinations` : ""}.`}</p>}
         </div>
         {!mto && (
           <div style={{ display: "flex", gap: 4 }}>
@@ -192,6 +194,17 @@ export function AdvancedPanel({ productId, onChanged }: Props) {
     } finally { setBusy(false); }
   }
 
+  async function saveThreshold(s: SkuRow, raw: string) {
+    const own = s.low_stock_threshold ?? null;
+    setError(null);
+    try {
+      if (!raw.trim()) { if (own !== null) { await api.patch(`/products/${productId}/skus/${s.id}`, { clear_low_stock_threshold: true }); await load(); flash("Warning level reset to the product's"); } return; }
+      const n = Number(raw);
+      if (!(n >= 0) || !Number.isInteger(n)) { setError("Enter a whole number (0 = no warning)"); return; }
+      if (n !== own) { await api.patch(`/products/${productId}/skus/${s.id}`, { low_stock_threshold: n }); await load(); flash("Warning level saved"); }
+    } catch (e) { setError(`${s.label || view!.name}: ${errText(e)}`); }
+  }
+
   async function saveCode(s: SkuRow) {
     const c = codeDraft[s.id];
     setCodeDraft(d => { const n = { ...d }; delete n[s.id]; return n; });
@@ -266,6 +279,33 @@ export function AdvancedPanel({ productId, onChanged }: Props) {
             </table>
           </div>
           <button type="button" onClick={() => setEditCodes(v => !v)} style={{ ...linkBtn, marginTop: 6 }}>{editCodes ? "Done" : "Edit codes"}</button>
+        </section>
+      )}
+
+      {!mto && view.skus.some(s => s.status !== "retired") && (
+        <section data-testid="item-thresholds">
+          <details>
+            <summary style={{ cursor: "pointer", fontSize: 13, fontWeight: 700 }}>Low-stock warning per item (optional)</summary>
+            <p style={{ ...muted, margin: "6px 0" }}>
+              Every item warns at the product's level ({view.low_stock_threshold || "off"}). Type a number to give one item its own level; empty = the product's level; 0 = no warning for that item.
+            </p>
+            <div style={{ border: "1px solid var(--border)", borderRadius: 10, overflow: "auto", maxHeight: 260 }}>
+              <table className="admin-table" style={{ fontSize: 12 }}>
+                <tbody>
+                  {view.skus.filter(s => s.status !== "retired").map(s => (
+                    <tr key={s.id}>
+                      <td style={{ width: "55%" }}>{s.label || view.name}</td>
+                      <td>
+                        <input type="number" min={0} className="admin-input" aria-label={`Low-stock warning for ${s.label || view.name}`} data-testid="item-threshold"
+                          style={{ width: 90, height: 28, padding: "4px 8px" }} defaultValue={s.low_stock_threshold ?? ""} placeholder={String(view.low_stock_threshold)}
+                          onBlur={e => saveThreshold(s, e.target.value)} onKeyDown={e => { if (e.key === "Enter") (e.target as HTMLInputElement).blur(); }} />
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </details>
         </section>
       )}
 

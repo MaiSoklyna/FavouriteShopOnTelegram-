@@ -172,6 +172,14 @@ export interface Product {
   has_variants?: boolean;
   /** Stock (migration 043). "made_to_order" products are not counted; stocked ones have `skus`. */
   stock_mode?: StockMode;
+  /** Dashboard list (migration 043): In stock / Low / Out of stock / Made to order, and the available / reserved split */
+  stock_state?: "in" | "low" | "out" | "made_to_order";
+  available_quantity?: number;
+  reserved_quantity?: number;
+  low_stock_items?: number;
+  out_of_stock_items?: number;
+  /** The product's only item when it has no options (quick + / - in the list), else null */
+  sole_sku_id?: string | null;
   daily_limit?: number | null;
   sold_out_until?: string | null;
   lead_time_minutes?: number | null;

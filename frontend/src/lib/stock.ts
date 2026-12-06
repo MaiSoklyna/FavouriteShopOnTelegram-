@@ -39,16 +39,39 @@ export function leadLabel(minutes: number | null | undefined): string {
 
 // ── Shapes returned by GET /products/{id}/stock and the product (migration 043) ──
 
+export type StockState = "in" | "low" | "out";
+
 export interface SkuRow {
   id: string; sku_code: string; status: "active" | "paused" | "retired"; stock: number;
   option_ids: number[]; label: string | null;
+  /** = stock: what can still be sold */
+  available_quantity?: number;
+  /** held by orders that have not shipped yet */
+  reserved_quantity?: number;
+  /** this item's own warning level (null = the product's) */
+  low_stock_threshold?: number | null;
+  effective_low_stock_threshold?: number;
+  state?: StockState;
 }
+
+/** In stock / low / out for a number. Uses the server's own `state` for the saved number, else the old maths. */
+export function stockState(n: number, threshold: number): StockState {
+  if (n <= 0) return "out";
+  return threshold > 0 && n <= threshold ? "low" : "in";
+}
+export function skuState(s: SkuRow, fallbackThreshold: number, shown: number = s.stock): StockState {
+  if (shown === s.stock && s.state) return s.state;
+  return stockState(shown, s.effective_low_stock_threshold ?? fallbackThreshold);
+}
+
+export const RESERVED_HINT = "Held by orders that have not shipped yet";
 
 export interface StockView {
   id: number; name: string; stock_mode: "stocked" | "made_to_order";
   daily_limit: number | null; sold_out_today: boolean; low_stock_threshold: number;
   lead_time_minutes: number | null; shop_default_lead_time_minutes: number | null;
   sold_today?: number; skus: SkuRow[]; combinations?: number;
+  available_quantity?: number; reserved_quantity?: number; low_stock_items?: number; out_of_stock_items?: number;
 }
 
 /** A saved variant group with its options on sale (not deleted), for the stock views */
