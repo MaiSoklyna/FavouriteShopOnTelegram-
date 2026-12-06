@@ -51,6 +51,10 @@ async def change_status(
         # Paid online? The customer is owed the money back (no-op for unpaid and cash orders)
         await refunds.request(db, order, "order_cancelled", actor_type=actor_type, actor_id=actor_id)
 
+    if new_status in ("shipped", "delivered"):
+        # The goods left the shop: the quantity the order reserved is released for good (once per order)
+        await inventory.fulfill_for_order(db, order_id)
+
     if new_status == "delivered":
         await settlement.on_order_status_changed(db, order_id, new_status, **actor)
         await loyalty.on_order_delivered(db, order_id)  # points are earned on delivery, not on placing

@@ -108,6 +108,9 @@ async def list_products(
                 raise
             products = await q.select(columns)
 
+        if products and await inventory.sku_ready(db):
+            await _add_stock_badges(db, products)
+
         # Enrich with shop (owner) and category names
         if products:
             merchant_ids = list({p["merchant_id"] for p in products if p.get("merchant_id")})
@@ -790,6 +793,31 @@ def _own_merchant_id(user: TokenClaims) -> int:
     if not user.merchant_id:
         raise ForbiddenError("Your account is not linked to a shop")
     return user.merchant_id
+
+
+async def _add_stock_badges(db, products: list[dict]) -> None:
+    """Per product for the dashboard list: available / reserved counts and an In stock / Low / Out badge."""
+    ids = [p["id"] for p in products]
+    rows = await (
+        db.from_("product_skus").in_("product_id", ids).eq("status", "active")
+        .select("product_id,stock,reserved_quantity,low_stock_threshold")
+    )
+    by_product: dict[int, list[dict]] = {}
+    for r in rows:
+        by_product.setdefault(r["product_id"], []).append(r)
+    for p in products:
+        if p.get("stock_mode") == "made_to_order":
+            p["stock_state"] = "made_to_order"
+            continue
+        skus = by_product.get(p["id"], [])
+        p["available_quantity"] = sum(s["stock"] for s in skus)
+        p["reserved_quantity"] = sum(s.get("reserved_quantity") or 0 for s in skus)
+        states = [inventory.stock_state(s["stock"], inventory.effective_threshold(s.get("low_stock_threshold"), p.get("low_stock_threshold")))
+                  for s in skus]
+        p["low_stock_items"] = states.count("low")
+        p["out_of_stock_items"] = states.count("out")
+        # Out = nothing left to sell; Low = something is at or under its warning level
+        p["stock_state"] = "out" if p["available_quantity"] <= 0 else ("low" if "low" in states or "out" in states else "in")
 
 
 def audit_actor(user: TokenClaims) -> dict:

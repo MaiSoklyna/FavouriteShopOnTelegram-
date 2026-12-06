@@ -114,7 +114,9 @@ CREATE TABLE IF NOT EXISTS product_skus (
   sku_code    text        NOT NULL,
   option_key  text        NOT NULL DEFAULT '',          -- sorted variant option ids, "18,21"; empty = no variants
   status      text        NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'retired')),
-  stock       integer     NOT NULL DEFAULT 0 CHECK (stock >= 0),
+  stock       integer     NOT NULL DEFAULT 0 CHECK (stock >= 0),            -- AVAILABLE quantity: what can still be sold
+  reserved_quantity   integer NOT NULL DEFAULT 0 CHECK (reserved_quantity >= 0),   -- held by orders not shipped yet
+  low_stock_threshold integer CHECK (low_stock_threshold IS NULL OR low_stock_threshold >= 0),  -- empty = the product's setting
   created_at  timestamptz NOT NULL DEFAULT now(),
   updated_at  timestamptz NOT NULL DEFAULT now(),
   retired_at  timestamptz,
@@ -131,9 +133,10 @@ CREATE TABLE IF NOT EXISTS stock_movements (
   sku_code    text,                                      -- snapshot
   product_id  bigint      NOT NULL REFERENCES products(id) ON DELETE CASCADE,
   merchant_id bigint      NOT NULL REFERENCES merchants(id),
-  change      integer     NOT NULL,
+  change      integer     NOT NULL,                      -- change of the AVAILABLE quantity
+  reserved_change integer NOT NULL DEFAULT 0,            -- change of the RESERVED quantity (sale +, shipped -, cancelled -)
   stock_after integer     NOT NULL CHECK (stock_after >= 0),
-  reason      text        NOT NULL CHECK (reason IN ('sale', 'order_cancelled', 'restock', 'correction', 'damaged',
+  reason      text        NOT NULL CHECK (reason IN ('sale', 'order_fulfilled', 'order_cancelled', 'restock', 'correction', 'damaged',
                                                      'lost', 'returned', 'import', 'opening_balance', 'closing_balance')),
   order_id    bigint      REFERENCES orders(id),
   order_ref   text,                                      -- the order code, until the order row exists
@@ -164,7 +167,19 @@ CREATE TABLE IF NOT EXISTS order_stock_releases (
 CREATE UNIQUE INDEX IF NOT EXISTS order_stock_releases_uq
   ON order_stock_releases (order_id, product_id, COALESCE(sku_id, '00000000-0000-0000-0000-000000000000'::uuid));
 
+-- One row per order line group already shipped: fulfilling twice is a no-op, and a cancel after shipping
+-- restocks the available quantity only (the reserved quantity was already released).
+CREATE TABLE IF NOT EXISTS order_stock_fulfilments (
+  order_id     bigint NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  product_id   bigint NOT NULL,
+  sku_id       uuid,
+  fulfilled_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS order_stock_fulfilments_uq
+  ON order_stock_fulfilments (order_id, product_id, COALESCE(sku_id, '00000000-0000-0000-0000-000000000000'::uuid));
+
 ALTER TABLE product_skus          ENABLE ROW LEVEL SECURITY;
+ALTER TABLE order_stock_fulfilments ENABLE ROW LEVEL SECURITY;
 ALTER TABLE stock_movements       ENABLE ROW LEVEL SECURITY;
 ALTER TABLE product_daily_sales   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE order_stock_releases  ENABLE ROW LEVEL SECURITY;
@@ -435,7 +450,8 @@ BEGIN
           USING ERRCODE = 'P0001';
       END IF;
 
-      UPDATE product_skus SET stock = stock - l.qty, updated_at = now()
+      -- one conditional UPDATE: the check and the move from available to reserved cannot be split by another buyer
+      UPDATE product_skus SET stock = stock - l.qty, reserved_quantity = reserved_quantity + l.qty, updated_at = now()
        WHERE id = l.sku_id AND status = 'active' AND stock >= l.qty
        RETURNING stock, sku_code INTO v_after, v_code;
       GET DIAGNOSTICS v_rows = ROW_COUNT;
@@ -447,8 +463,8 @@ BEGIN
         RAISE EXCEPTION '"%" (%) just sold out or has fewer left than you asked for', p.name, v_label USING ERRCODE = 'P0001';
       END IF;
 
-      INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, stock_after, reason, order_ref, actor_type)
-      VALUES (l.sku_id, v_code, l.product_id, p.merchant_id, -l.qty, v_after, 'sale', p_order_ref, 'customer');
+      INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, reserved_change, stock_after, reason, order_ref, actor_type)
+      VALUES (l.sku_id, v_code, l.product_id, p.merchant_id, -l.qty, l.qty, v_after, 'sale', p_order_ref, 'customer');
     END IF;
   END LOOP;
 END $$;
@@ -471,7 +487,7 @@ CREATE OR REPLACE FUNCTION release_stock(p_items jsonb, p_order_id bigint DEFAUL
 RETURNS void
 LANGUAGE plpgsql AS $$
 DECLARE
-  l record; p record; v_after integer; v_code text; v_rows integer; v_day date;
+  l record; p record; v_after integer; v_code text; v_rows integer; v_day date; v_fulfilled boolean; v_res integer;
 BEGIN
   IF p_order_id IS NOT NULL THEN
     SELECT (created_at AT TIME ZONE 'Asia/Phnom_Penh')::date INTO v_day FROM orders WHERE id = p_order_id;
@@ -492,10 +508,43 @@ BEGIN
       UPDATE product_daily_sales SET quantity = GREATEST(quantity - l.qty, 0)
        WHERE product_id = l.product_id AND day = v_day;
     ELSE
-      UPDATE product_skus SET stock = stock + l.qty, updated_at = now()
+      -- cancelled before shipping: the reserved quantity goes back to available.
+      -- cancelled after shipping: the goods already left, only the available quantity is restored.
+      v_fulfilled := p_order_id IS NOT NULL AND EXISTS (
+        SELECT 1 FROM order_stock_fulfilments f
+         WHERE f.order_id = p_order_id AND f.product_id = l.product_id AND f.sku_id IS NOT DISTINCT FROM l.sku_id);
+      SELECT CASE WHEN v_fulfilled THEN 0 ELSE LEAST(l.qty, reserved_quantity) END INTO v_res
+        FROM product_skus WHERE id = l.sku_id;            -- LEAST: orders placed before 043 never reserved anything
+      UPDATE product_skus SET stock = stock + l.qty, reserved_quantity = reserved_quantity - COALESCE(v_res, 0), updated_at = now()
        WHERE id = l.sku_id RETURNING stock, sku_code INTO v_after, v_code;
-      INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, stock_after, reason, order_id, actor_type)
-      VALUES (l.sku_id, v_code, l.product_id, p.merchant_id, l.qty, v_after, 'order_cancelled', p_order_id, 'system');
+      INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, reserved_change, stock_after, reason, order_id, actor_type)
+      VALUES (l.sku_id, v_code, l.product_id, p.merchant_id, l.qty, -COALESCE(v_res, 0), v_after, 'order_cancelled', p_order_id, 'system');
+    END IF;
+  END LOOP;
+END $$;
+
+-- The order was shipped: what it reserved is gone for good (reserved quantity down, available untouched).
+-- Once per order line group (the marker row), so shipped -> delivered, or two taps, count once.
+CREATE OR REPLACE FUNCTION fulfill_stock(p_items jsonb, p_order_id bigint)
+RETURNS void
+LANGUAGE plpgsql AS $$
+DECLARE l record; p record; v_rows integer; v_res integer; v_stock integer; v_code text;
+BEGIN
+  IF p_order_id IS NULL THEN RAISE EXCEPTION 'Invalid stock request' USING ERRCODE = 'P0001'; END IF;
+  FOR l IN SELECT * FROM resolve_stock_lines(p_items, true) LOOP
+    CONTINUE WHEN l.sku_id IS NULL;                          -- made to order: nothing is reserved
+    SELECT id, merchant_id INTO p FROM products WHERE id = l.product_id FOR UPDATE;
+    INSERT INTO order_stock_fulfilments (order_id, product_id, sku_id) VALUES (p_order_id, l.product_id, l.sku_id)
+      ON CONFLICT DO NOTHING;
+    GET DIAGNOSTICS v_rows = ROW_COUNT;
+    CONTINUE WHEN v_rows = 0;                                -- already fulfilled
+
+    SELECT LEAST(l.qty, reserved_quantity) INTO v_res FROM product_skus WHERE id = l.sku_id;
+    IF COALESCE(v_res, 0) > 0 THEN
+      UPDATE product_skus SET reserved_quantity = reserved_quantity - v_res, updated_at = now()
+       WHERE id = l.sku_id RETURNING stock, sku_code INTO v_stock, v_code;
+      INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, reserved_change, stock_after, reason, order_id, actor_type)
+      VALUES (l.sku_id, v_code, l.product_id, p.merchant_id, 0, -v_res, v_stock, 'order_fulfilled', p_order_id, 'system');
     END IF;
   END LOOP;
 END $$;
@@ -768,6 +817,7 @@ CREATE TRIGGER variant_group_limit_trg BEFORE INSERT OR UPDATE OF kind ON produc
 
 REVOKE ALL ON FUNCTION reserve_stock(jsonb, text)               FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION release_stock(jsonb, bigint)             FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION fulfill_stock(jsonb, bigint)             FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION adjust_stock(uuid, integer, integer, text, text, bigint, text) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION attach_stock_order(text, bigint)         FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION retire_option(integer, boolean, text, bigint) FROM PUBLIC, anon, authenticated;
@@ -775,15 +825,15 @@ REVOKE ALL ON FUNCTION sync_product_skus(bigint)                FROM PUBLIC, ano
 REVOKE ALL ON FUNCTION recount_product_stock(bigint)            FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION regenerate_sku_codes(bigint)             FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION resolve_stock_lines(jsonb, boolean)     FROM PUBLIC, anon, authenticated;
-REVOKE ALL ON TABLE product_skus, stock_movements, product_daily_sales, order_stock_releases FROM anon, authenticated;
+REVOKE ALL ON TABLE product_skus, stock_movements, product_daily_sales, order_stock_releases, order_stock_fulfilments FROM anon, authenticated;
 
 DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
-    GRANT EXECUTE ON FUNCTION reserve_stock(jsonb, text), release_stock(jsonb, bigint),
+    GRANT EXECUTE ON FUNCTION reserve_stock(jsonb, text), release_stock(jsonb, bigint), fulfill_stock(jsonb, bigint),
       adjust_stock(uuid, integer, integer, text, text, bigint, text), attach_stock_order(text, bigint),
       retire_option(integer, boolean, text, bigint), sync_product_skus(bigint), recount_product_stock(bigint), regenerate_sku_codes(bigint),
       resolve_stock_lines(jsonb, boolean) TO service_role;
-    GRANT ALL ON TABLE product_skus, stock_movements, product_daily_sales, order_stock_releases TO service_role;
+    GRANT ALL ON TABLE product_skus, stock_movements, product_daily_sales, order_stock_releases, order_stock_fulfilments TO service_role;
   END IF;
 END $$;
 

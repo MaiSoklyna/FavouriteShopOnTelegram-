@@ -709,3 +709,282 @@ def test_codes_are_refreshed_by_the_system_after_options_are_saved():
               grp("Gift wrap", [opt("Yes", 14)], id=102, kind="choice", sort=2)]
     run(option_groups.save(db, 1, groups))
     assert ("regenerate_sku_codes", {"p_product_id": 1}) in db.rpc_calls
+
+
+
+# ═══════════════════════════════════════════════════════════════
+#  Reserved quantity, shipping, low-stock alerts (available / reserved split)
+# ═══════════════════════════════════════════════════════════════
+
+def reserved(db, options=(10, 12)):
+    return db.sku(1, list(options))["reserved_quantity"]
+
+
+def test_checkout_moves_stock_from_available_to_reserved():
+    db = tee_shop()
+    sku = db.sku(1, [10, 12])
+    run(inventory.reserve_stock(db, [line(qty=2, options=(10, 12))], order_ref="ORD-1"))
+    assert (sku["stock"], sku["reserved_quantity"]) == (0, 2)
+
+
+def test_only_the_available_quantity_can_be_sold_while_others_are_reserved():
+    db = tee_shop()
+    run(inventory.reserve_stock(db, [line(qty=2, options=(10, 12))]))           # all of M Pink is now reserved
+    with pytest.raises(BadRequestError):
+        run(inventory.reserve_stock(db, [line(qty=1, options=(10, 12))]))
+    assert reserved(db) == 2
+
+
+def test_concurrent_checkouts_never_reserve_more_than_exists():
+    db = tee_shop()
+    db.sku(1, [10, 12])["stock"] = 3
+
+    async def go():
+        return await asyncio.gather(*(inventory.reserve_stock(db, [line(qty=1, options=(10, 12))]) for _ in range(10)),
+                                    return_exceptions=True)
+
+    results = run(go())
+    sku = db.sku(1, [10, 12])
+    assert sum(r is None for r in results) == 3 and sum(isinstance(r, BadRequestError) for r in results) == 7
+    assert (sku["stock"], sku["reserved_quantity"]) == (0, 3)                    # nothing oversold, nothing lost
+
+
+def order_with_items(db, order_id, qty, options=(10, 12), status="pending"):
+    sku = db.sku(1, list(options))
+    db.tables["orders"].append({"id": order_id, "order_code": f"ORD-{order_id}", "merchant_id": 3, "user_id": 1, "status": status,
+                                "payment_method": "cod", "payment_status": "pending"})
+    db.tables["order_items"].append({"id": order_id, "order_id": order_id, "product_id": 1, "quantity": qty, "sku_id": sku["id"],
+                                     "selected_variants": line(options=options)["selected_variants"]})
+
+
+@pytest.fixture
+def lifecycle(monkeypatch):
+    """change_status wired to a V2Db with every outside effect stubbed."""
+    from app.services import coupons, loyalty, notify, order_status, refunds, settlement
+
+    async def noop(*a, **k):
+        return None
+
+    for mod, name in [(settlement, "on_order_status_changed"), (coupons, "release_for_order"), (loyalty, "on_order_cancelled"),
+                      (loyalty, "on_order_delivered"), (notify, "order_status_changed"), (refunds, "request")]:
+        monkeypatch.setattr(mod, name, noop)
+    from app.services import deliveries
+    monkeypatch.setattr(deliveries, "order_cancelled", noop)
+    monkeypatch.setattr(deliveries, "order_delivered", noop)
+    return order_status
+
+
+def move(order_status, db, order_id, status, new_status):
+    run(order_status.change_status(db, {"id": order_id, "status": status}, new_status, actor_type="owner", actor_id="9"))
+
+
+def test_shipping_releases_the_reserved_quantity_and_keeps_available(lifecycle):
+    db = tee_shop()
+    run(inventory.reserve_stock(db, [line(qty=2, options=(10, 12))], order_ref="ORD-7"))
+    order_with_items(db, 7, 2, status="processing")
+    run(inventory.attach_order(db, "ORD-7", 7))
+    sku = db.sku(1, [10, 12])
+    assert (sku["stock"], sku["reserved_quantity"]) == (0, 2)
+    move(lifecycle, db, 7, "processing", "shipped")
+    assert (sku["stock"], sku["reserved_quantity"]) == (0, 0)
+    fulfilled = [m for m in db.tables["stock_movements"] if m["reason"] == "order_fulfilled"]
+    assert len(fulfilled) == 1 and fulfilled[0]["change"] == 0 and fulfilled[0]["reserved_change"] == -2
+    move(lifecycle, db, 7, "shipped", "delivered")                       # delivered after shipped: not counted twice
+    assert len([m for m in db.tables["stock_movements"] if m["reason"] == "order_fulfilled"]) == 1
+
+
+def test_cancelling_before_shipping_restores_available(lifecycle):
+    db = tee_shop()
+    run(inventory.reserve_stock(db, [line(qty=2, options=(10, 12))], order_ref="ORD-8"))
+    order_with_items(db, 8, 2, status="processing")
+    sku = db.sku(1, [10, 12])
+    move(lifecycle, db, 8, "processing", "cancelled")
+    assert (sku["stock"], sku["reserved_quantity"]) == (2, 0)
+    cancelled = [m for m in db.tables["stock_movements"] if m["reason"] == "order_cancelled"]
+    assert len(cancelled) == 1 and cancelled[0]["change"] == 2 and cancelled[0]["reserved_change"] == -2
+
+
+def test_cancelling_after_shipping_restocks_available_only(lifecycle):
+    db = tee_shop()
+    run(inventory.reserve_stock(db, [line(qty=2, options=(10, 12))], order_ref="ORD-9"))
+    order_with_items(db, 9, 2, status="processing")
+    sku = db.sku(1, [10, 12])
+    move(lifecycle, db, 9, "processing", "shipped")
+    run(inventory.release_for_order(db, 9))                              # a return / late cancel
+    assert (sku["stock"], sku["reserved_quantity"]) == (2, 0)            # reserved is not released a second time
+    run(inventory.release_for_order(db, 9))
+    assert sku["stock"] == 2
+
+
+def test_orders_from_before_043_can_ship_and_cancel_without_going_negative(lifecycle):
+    db = tee_shop()                                                      # nothing was ever reserved for this order
+    order_with_items(db, 10, 1, status="processing")
+    sku = db.sku(1, [10, 12])
+    move(lifecycle, db, 10, "processing", "shipped")
+    assert sku["reserved_quantity"] == 0
+    run(inventory.release_for_order(db, 10))
+    assert sku["reserved_quantity"] == 0 and sku["stock"] == 3
+
+
+def test_fulfilling_never_breaks_a_status_change(lifecycle):
+    class Broken(V2Db):
+        async def rpc(self, name, params):
+            if name == "fulfill_stock":
+                raise pg_error("boom", "XX000", 500)
+            return await super().rpc(name, params)
+    db = Broken()
+    db.add_product(1, "Tee")
+    db.tables["orders"].append({"id": 11, "order_code": "ORD-11", "merchant_id": 3, "user_id": 1, "status": "processing",
+                                "payment_method": "cod", "payment_status": "pending"})
+    db.tables["order_items"].append({"id": 1, "order_id": 11, "product_id": 1, "quantity": 1, "selected_variants": None})
+    move(lifecycle, db, 11, "processing", "shipped")                     # no exception
+    assert db.tables["orders"][0]["status"] == "shipped"
+
+
+def test_before_043_shipping_does_nothing_to_stock(lifecycle):
+    db = V2Db(version="none")
+    db.tables["orders"].append({"id": 12, "order_code": "ORD-12", "merchant_id": 3, "user_id": 1, "status": "processing",
+                                "payment_method": "cod", "payment_status": "pending"})
+    move(lifecycle, db, 12, "processing", "shipped")
+    assert db.tables["orders"][0]["status"] == "shipped"
+
+
+# ── low-stock alerts ──────────────────────────────────────────────
+
+@pytest.fixture
+def alerts(monkeypatch):
+    from app.services import low_stock, notify
+    sent = {"inbox": [], "telegram": []}
+
+    async def inbox(db, merchant_id, kind, title, body, **kw):
+        sent["inbox"].append((merchant_id, kind, title, body, kw.get("dedupe_key")))
+        return True
+
+    async def telegram(chat_id, *, shop_name, rows):
+        sent["telegram"].append((chat_id, shop_name, rows))
+        return True
+
+    import bot.notifications as bot_notifications
+    monkeypatch.setattr(notify, "notify_merchant", inbox)
+    monkeypatch.setattr(bot_notifications, "send_low_stock_to_merchant_group", telegram)
+    sent["module"] = low_stock
+    return sent
+
+
+def low_db(stock, **sku_extra):
+    db = tee_shop()
+    db.tables["merchants"].append({"id": 3, "name": "Bloom", "telegram_group_id": -100123})
+    db.row("products", 1)["low_stock_threshold"] = 5
+    sku = db.sku(1, [10, 12])
+    sku["stock"] = stock
+    sku.update(sku_extra)
+    return db
+
+
+def sell(db, qty, alerts_):
+    items = [{**line(qty=qty, options=(10, 12)), "id": 1}]
+    run(inventory.reserve_stock(db, items, order_ref="ORD-L"))
+    return run(alerts_["module"].after_sale(db, items, merchant_id=3, order_ref="ORD-L"))
+
+
+def test_a_sale_that_crosses_the_warning_level_alerts_the_shop_inbox_and_telegram(alerts):
+    db = low_db(7)                                                      # level 5
+    crossed = sell(db, 3, alerts)                                       # 7 -> 4
+    assert [(c["name"], c["label"], c["left"]) for c in crossed] == [("Tee", "M · Pink", 4)]
+    assert alerts["inbox"] == [(3, "low_stock", "Low stock", "Tee (M · Pink): 4 left", "low_stock:ORD-L")]
+    assert alerts["telegram"][0][0] == -100123 and alerts["telegram"][0][2][0]["left"] == 4
+
+
+def test_an_item_that_was_already_low_does_not_alert_again(alerts):
+    db = low_db(4)
+    assert sell(db, 1, alerts) == [] and alerts["inbox"] == [] and alerts["telegram"] == []
+
+
+def test_selling_out_says_sold_out(alerts):
+    db = low_db(2)
+    crossed = sell(db, 2, alerts)
+    assert crossed[0]["left"] == 0 and alerts["inbox"][0][2] == "Sold out" and "sold out" in alerts["inbox"][0][3]
+
+
+def test_a_sale_that_stays_above_the_level_is_silent(alerts):
+    db = low_db(20)
+    assert sell(db, 2, alerts) == [] and alerts["inbox"] == []
+
+
+def test_the_items_own_threshold_overrides_the_products(alerts):
+    db = low_db(12, low_stock_threshold=10)                             # this item warns at 10
+    crossed = sell(db, 3, alerts)                                       # 12 -> 9
+    assert crossed and crossed[0]["threshold"] == 10
+
+
+def test_a_threshold_of_zero_switches_the_warning_off(alerts):
+    db = low_db(3, low_stock_threshold=0)
+    assert sell(db, 3, alerts) == [] and alerts["inbox"] == []
+
+
+def test_made_to_order_products_are_never_low(alerts):
+    db = V2Db()
+    db.add_product(5, "Cake", mode="made_to_order")
+    items = [{**line(pid=5, qty=1), "id": 1}]
+    run(inventory.reserve_stock(db, items))
+    assert run(alerts["module"].after_sale(db, items, merchant_id=3)) == [] and alerts["inbox"] == []
+
+
+def test_a_failing_alert_never_breaks_the_order(alerts, monkeypatch):
+    from app.services import notify
+
+    async def boom(*a, **k):
+        raise RuntimeError("telegram down")
+
+    monkeypatch.setattr(notify, "notify_merchant", boom)
+    db = low_db(7)
+    sell(db, 3, alerts)                                                 # no exception
+
+
+def test_placing_an_order_that_pushes_stock_low_alerts_the_shop(shop, alerts):
+    shop["db"] = db = v2_order_db()
+    db.tables["merchants"][0]["telegram_group_id"] = -100123
+    db.row("products", 1)["low_stock_threshold"] = 5
+    db.sku(1, [10, 12])["stock"] = 6
+    shop["items"] = [{**line(qty=2, options=(10, 12)), "id": 1}]        # 6 -> 4: crosses 5
+    run(place(shop))
+    assert len(alerts["inbox"]) == 1 and alerts["telegram"][0][2][0]["left"] == 4
+
+
+# ── dashboard numbers ─────────────────────────────────────────────
+
+def test_the_product_list_badges_in_stock_low_and_out():
+    from app.routes import products as products_route
+    db = V2Db()
+    for pid, stocks in ((1, [30, 30]), (2, [30, 4]), (3, [0, 0]), (4, [2])):
+        db.add_product(pid, f"P{pid}", stock=sum(stocks), low_stock_threshold=5)
+        for i, st in enumerate(stocks):
+            db.add_sku(pid, [i], st)
+    db.add_product(9, "Cake", mode="made_to_order")
+    db.sku(1, [0])["reserved_quantity"] = 3
+    rows = [db.row("products", i) for i in (1, 2, 3, 4, 9)]
+    run(products_route._add_stock_badges(db, rows))
+    states = {r["id"]: r["stock_state"] for r in rows}
+    assert states == {1: "in", 2: "low", 3: "out", 4: "low", 9: "made_to_order"}
+    assert rows[0]["available_quantity"] == 60 and rows[0]["reserved_quantity"] == 3
+    assert rows[1]["low_stock_items"] == 1 and rows[2]["out_of_stock_items"] == 2
+
+
+def test_the_stock_view_shows_available_reserved_and_state(dash):
+    db = dash["db"]
+    sku = db.sku(1, [10, 12])
+    sku["reserved_quantity"] = 3
+    sku["stock"] = 4
+    out = run(inventory_route.get_stock(1, user=OWNER))
+    row = next(s for s in out["skus"] if s["label"] == "M · Pink")
+    assert (row["available_quantity"], row["reserved_quantity"], row["state"]) == (4, 3, "low")
+    assert out["reserved_quantity"] == 3 and out["low_stock_items"] >= 1 and out["out_of_stock_items"] == 2
+
+
+def test_an_item_can_have_its_own_warning_level(dash):
+    db = dash["db"]
+    sku = db.sku(1, [10, 12])
+    run(inventory_route.update_sku(1, sku["id"], inventory_route.SkuUpdate(low_stock_threshold=1), user=OWNER))
+    assert sku["low_stock_threshold"] == 1
+    run(inventory_route.update_sku(1, sku["id"], inventory_route.SkuUpdate(clear_low_stock_threshold=True), user=OWNER))
+    assert sku["low_stock_threshold"] is None

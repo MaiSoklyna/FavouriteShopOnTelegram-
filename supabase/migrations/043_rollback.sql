@@ -78,6 +78,7 @@ ALTER TABLE product_variants
   DROP COLUMN IF EXISTS linked_attribute_key;
 
 -- 5. New tables
+DROP TABLE IF EXISTS order_stock_fulfilments;
 DROP TABLE IF EXISTS order_stock_releases;
 DROP TABLE IF EXISTS stock_movements;
 DROP TABLE IF EXISTS product_daily_sales;
@@ -86,6 +87,7 @@ DROP TABLE IF EXISTS product_skus;
 -- 6. New functions
 DROP FUNCTION IF EXISTS reserve_stock(jsonb, text);
 DROP FUNCTION IF EXISTS release_stock(jsonb, bigint);
+DROP FUNCTION IF EXISTS fulfill_stock(jsonb, bigint);
 DROP FUNCTION IF EXISTS adjust_stock(uuid, integer, integer, text, text, bigint, text);
 DROP FUNCTION IF EXISTS attach_stock_order(text, bigint);
 DROP FUNCTION IF EXISTS retire_option(integer, boolean, text, bigint);

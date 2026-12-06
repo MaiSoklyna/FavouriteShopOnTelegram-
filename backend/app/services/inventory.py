@@ -154,6 +154,25 @@ async def release_for_order(db, order_id: int) -> None:
     await release_stock(db, items, order_id=order_id)
 
 
+async def fulfill_for_order(db, order_id: int) -> None:
+    """The order was shipped: what it reserved is gone for good. Safe to call twice (shipped, then delivered).
+
+    Never raises: a status change must not fail on stock bookkeeping. Before migration 043 there is no
+    reserved quantity and this does nothing.
+    """
+    try:
+        items = await db.from_("order_items").eq("order_id", order_id).select()
+        lines = stock_lines(items)
+        if not lines:
+            return
+        await db.rpc("fulfill_stock", {"p_items": lines, "p_order_id": order_id})
+    except httpx.HTTPStatusError as exc:
+        if not _function_missing(exc):
+            logger.exception("Could not mark the stock of order %s as shipped", order_id)
+    except Exception:
+        logger.exception("Could not mark the stock of order %s as shipped", order_id)
+
+
 async def _legacy_adjust(db, lines: list[dict], *, sign: int) -> None:
     """Pre-026 behaviour (read, change, write; clamped at zero). Only used until migration 026 is run."""
     for line in lines:
@@ -176,6 +195,19 @@ async def _legacy_adjust(db, lines: list[dict], *, sign: int) -> None:
 
 def cambodia_today() -> str:
     return datetime.now(CAMBODIA).date().isoformat()
+
+
+def effective_threshold(sku_threshold, product_threshold) -> int:
+    """The low-stock warning level of an item: its own, else the product's, else 5. 0 = no warning."""
+    level = sku_threshold if sku_threshold is not None else product_threshold
+    return 5 if level is None else int(level)
+
+
+def stock_state(available: int, threshold: int) -> str:
+    """'out' (nothing left to sell), 'low' (at or under the warning level) or 'in'."""
+    if available <= 0:
+        return "out"
+    return "low" if threshold > 0 and available <= threshold else "in"
 
 
 def option_key(option_ids: list[int]) -> str:

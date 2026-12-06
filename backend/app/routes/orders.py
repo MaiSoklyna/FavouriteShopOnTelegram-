@@ -29,7 +29,7 @@ from app.core.permissions import Perm, denied_message, role_can
 from app.core.security import TokenClaims
 from app.db.client import SupabaseClient
 from app.services import (
-    activity, audit, coupons, deliveries, inventory, notify, order_expiry, order_status, refunds, settlement,
+    activity, audit, coupons, deliveries, inventory, low_stock, notify, order_expiry, order_status, refunds, settlement,
     order_group, shop_reviews, shop_setup,
 )
 from app.services import payment_methods, promo_schedule
@@ -241,6 +241,9 @@ async def place_order(request_body: dict, user: TokenClaims = require_role(Role.
                 except Exception:
                     logger.exception("Could not cancel half-created order %s", order_id)
             raise
+
+        # ── Low-stock alert: this sale may have pushed an item to its warning level (best effort) ──
+        await low_stock.after_sale(db, items, merchant_id=merchant_id, order_ref=order_code)
 
         # ── Clean up cart ───────────────────────────────────────
         await db.from_("cart_items").eq("cart_id", cart["id"]).delete()

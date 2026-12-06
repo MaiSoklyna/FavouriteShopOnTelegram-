@@ -353,6 +353,83 @@ BEGIN
   IF (SELECT count(*) FROM stock_movements WHERE sku_id = v_sku) <> 2 THEN RAISE EXCEPTION 'F3 FAILED: a no-op adjustment wrote a row'; END IF;
 END $$;
 
+-- ── H. Reserved quantity: reserved at checkout, released when shipped, restored when cancelled ─────
+DO $$
+DECLARE
+  v_prod bigint; v_sku uuid; v_o1 bigint; v_o2 bigint; v_o3 bigint; items jsonb;
+BEGIN
+  INSERT INTO products (name, merchant_id, base_price, stock) VALUES ('TEST reserve', 4, 9, 5) RETURNING id INTO v_prod;
+  PERFORM sync_product_skus(v_prod);
+  SELECT id INTO v_sku FROM product_skus WHERE product_id = v_prod;
+  items := jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 2));
+  INSERT INTO orders (order_code, merchant_id, total) VALUES ('RSV-1', 4, 18) RETURNING id INTO v_o1;
+  INSERT INTO orders (order_code, merchant_id, total) VALUES ('RSV-2', 4, 18) RETURNING id INTO v_o2;
+  INSERT INTO orders (order_code, merchant_id, total) VALUES ('RSV-3', 4, 18) RETURNING id INTO v_o3;
+
+  -- H1 checkout moves stock from available to reserved (5 -> 3 available, 2 reserved)
+  PERFORM reserve_stock(items, 'RSV-1');
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> 3 OR (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 2 THEN
+    RAISE EXCEPTION 'H1 FAILED: expected 3 available / 2 reserved';
+  END IF;
+  PERFORM attach_stock_order('RSV-1', v_o1);
+
+  -- H2 only the AVAILABLE quantity can be sold: 3 left, asking 4 fails and changes nothing
+  PERFORM pg_temp.expect_error(format('SELECT reserve_stock(%L::jsonb)',
+      jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 4))::text), 'just sold out', 'H2 only available stock is sellable');
+  IF (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 2 THEN RAISE EXCEPTION 'H2 FAILED: reserved changed'; END IF;
+
+  -- H3 shipped: reserved goes to 0, available stays 3, one order_fulfilled row; shipped twice / delivered = once
+  PERFORM fulfill_stock(items, v_o1);
+  PERFORM fulfill_stock(items, v_o1);
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> 3 OR (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 0 THEN
+    RAISE EXCEPTION 'H3 FAILED: expected 3 available / 0 reserved after shipping';
+  END IF;
+  IF (SELECT count(*) FROM stock_movements WHERE order_id = v_o1 AND reason = 'order_fulfilled' AND change = 0 AND reserved_change = -2) <> 1 THEN
+    RAISE EXCEPTION 'H3 FAILED: expected exactly one order_fulfilled row';
+  END IF;
+
+  -- H4 cancelled BEFORE shipping: reserved returns to available (3 -> 4 available after reserving 1 and cancelling it)
+  PERFORM reserve_stock(jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 1)), 'RSV-2');
+  PERFORM attach_stock_order('RSV-2', v_o2);
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> 2 OR (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 1 THEN
+    RAISE EXCEPTION 'H4 FAILED: expected 2 available / 1 reserved';
+  END IF;
+  PERFORM release_stock(jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 1)), v_o2);
+  PERFORM release_stock(jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 1)), v_o2);   -- double cancel
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> 3 OR (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 0 THEN
+    RAISE EXCEPTION 'H4 FAILED: expected 3 available / 0 reserved after cancelling before shipping';
+  END IF;
+
+  -- H5 cancelled/returned AFTER shipping: available is restored, reserved is not touched (it was already released)
+  PERFORM release_stock(items, v_o1);
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> 5 OR (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 0 THEN
+    RAISE EXCEPTION 'H5 FAILED: expected 5 available / 0 reserved after cancelling a shipped order';
+  END IF;
+
+  -- H6 orders placed before 043 never reserved anything: shipping and cancelling them must not break anything
+  INSERT INTO order_items (order_id, product_id, product_name, quantity, unit_price, subtotal, sku_id)
+    VALUES (v_o3, v_prod, 'TEST reserve', 1, 9, 9, v_sku);
+  PERFORM fulfill_stock(jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 1)), v_o3);    -- reserved is 0: nothing to release
+  IF (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 0 THEN RAISE EXCEPTION 'H6 FAILED'; END IF;
+  PERFORM release_stock(jsonb_build_array(jsonb_build_object('product_id', v_prod, 'quantity', 1)), v_o3);
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> 6 OR (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> 0 THEN
+    RAISE EXCEPTION 'H6 FAILED: reserved must never go below 0';
+  END IF;
+
+  -- H7 the books balance: available = opening + sum(change), reserved = sum(reserved_change), never negative
+  IF (SELECT stock FROM product_skus WHERE id = v_sku) <> (SELECT sum(change) FROM stock_movements WHERE sku_id = v_sku) THEN
+    RAISE EXCEPTION 'H7 FAILED: available differs from its history';
+  END IF;
+  IF (SELECT reserved_quantity FROM product_skus WHERE id = v_sku) <> (SELECT sum(reserved_change) FROM stock_movements WHERE sku_id = v_sku) THEN
+    RAISE EXCEPTION 'H7 FAILED: reserved differs from its history';
+  END IF;
+
+  -- H8 the low-stock threshold: nullable per SKU, never negative
+  UPDATE product_skus SET low_stock_threshold = 3 WHERE id = v_sku;
+  UPDATE product_skus SET low_stock_threshold = NULL WHERE id = v_sku;
+  PERFORM pg_temp.expect_error(format('UPDATE product_skus SET low_stock_threshold = -1 WHERE id = %L', v_sku), 'low_stock_threshold', 'H8 negative threshold');
+END $$;
+
 -- ── G. Old orders and the final invariant ───────────────────────────────────
 DO $$
 BEGIN
@@ -368,6 +445,12 @@ BEGIN
   IF EXISTS (SELECT 1 FROM products p WHERE p.stock_mode = 'stocked' AND EXISTS (SELECT 1 FROM product_skus s WHERE s.product_id = p.id)
                AND p.stock <> COALESCE((SELECT sum(stock) FROM product_skus s WHERE s.product_id = p.id AND s.status = 'active'), 0)) THEN
     RAISE EXCEPTION 'G2 FAILED: a product total differs from its SKUs';
+  END IF;
+END $$;
+
+DO $$ BEGIN
+  IF EXISTS (SELECT 1 FROM product_skus s WHERE s.reserved_quantity <> COALESCE((SELECT sum(reserved_change) FROM stock_movements m WHERE m.sku_id = s.id), 0)) THEN
+    RAISE EXCEPTION 'G3 FAILED: a SKU reserved quantity differs from its history';
   END IF;
 END $$;
 

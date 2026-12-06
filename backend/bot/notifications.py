@@ -275,3 +275,28 @@ async def send_order_placed_to_merchant_group(
     except Exception as e:
         logger.warning("Order group notification failed chat_id=%s order=%s: %s", chat_id, order_code, e)
         return False
+
+
+async def send_low_stock_to_merchant_group(chat_id: int, *, shop_name: str, rows: list[dict]) -> bool:
+    """Tell the shop's Telegram group that sales pushed items to their low-stock level. Never raises.
+
+    rows: [{"name": "T-shirt", "label": "M · Pink" or None, "left": 3, "threshold": 5}]
+    """
+    if not chat_id or not rows:
+        return False
+    lines = []
+    for r in rows:
+        what = f"{r['name']} ({r['label']})" if r.get("label") else r["name"]
+        left = "SOLD OUT" if r["left"] <= 0 else f"{r['left']} left"
+        lines.append(f"• {what}: <b>{left}</b>")
+    text = (
+        f"<b>⚠️ Low stock</b> — {shop_name}\n\n" + "\n".join(lines) +
+        f"\n\n<a href=\"{settings.ADMIN_PANEL_URL}/products\">Restock in dashboard</a>"
+    )
+    try:
+        async with Bot(token=settings.TELEGRAM_BOT_TOKEN) as bot:
+            await bot.send_message(chat_id=chat_id, text=text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+        return True
+    except Exception as e:
+        logger.warning("Low-stock notification failed chat_id=%s: %s", chat_id, e)
+        return False

@@ -104,7 +104,7 @@ class V2Db:
         self.tables = {t: [] for t in (
             "products", "product_skus", "product_variants", "product_variant_options", "stock_movements",
             "product_daily_sales", "orders", "order_items", "cart", "cart_items", "merchants",
-            "order_stock_releases", "users", "activity_events",
+            "order_stock_releases", "order_stock_fulfilments", "users", "activity_events",
         )}
 
     # ── set-up helpers ──
@@ -124,7 +124,8 @@ class V2Db:
     def add_sku(self, pid, option_ids, stock, *, code=None, status="active", merchant=3):
         key = ",".join(str(i) for i in sorted(option_ids))
         sku = {"id": str(uuid.uuid4()), "merchant_id": merchant, "product_id": pid, "option_key": key,
-               "sku_code": code or f"{pid}-{key or 'X'}", "status": status, "stock": stock}
+               "sku_code": code or f"{pid}-{key or 'X'}", "status": status, "stock": stock,
+               "reserved_quantity": 0, "low_stock_threshold": None}
         self.tables["product_skus"].append(sku)
         return sku
 
@@ -203,9 +204,11 @@ class V2Db:
             if s["status"] != "active" or s["stock"] < qty:
                 raise pg_error(f'"{p["name"]}" just sold out or has fewer left than you asked for')
             s["stock"] -= qty
+            s["reserved_quantity"] += qty
             p["stock"] -= qty
             self.tables["stock_movements"].append({"id": next(self.ids), "sku_id": sku_id, "product_id": pid, "change": -qty,
-                                                   "stock_after": s["stock"], "reason": "sale", "order_ref": p_order_ref, "order_id": None})
+                                                   "reserved_change": qty, "stock_after": s["stock"], "reason": "sale",
+                                                   "order_ref": p_order_ref, "order_id": None})
 
     def _fn_attach_stock_order(self, p_order_ref, p_order_id):
         n = 0
@@ -227,10 +230,30 @@ class V2Db:
                         d["quantity"] = max(d["quantity"] - qty, 0)
                 continue
             s = self.row("product_skus", sku_id)
+            fulfilled = p_order_id is not None and any(
+                f["order_id"] == p_order_id and f["product_id"] == pid and f["sku_id"] == sku_id for f in self.tables["order_stock_fulfilments"])
+            res = 0 if fulfilled else min(qty, s["reserved_quantity"])
             s["stock"] += qty
+            s["reserved_quantity"] -= res
             p["stock"] += qty if s["status"] == "active" else 0
             self.tables["stock_movements"].append({"id": next(self.ids), "sku_id": sku_id, "product_id": pid, "change": qty,
-                                                   "stock_after": s["stock"], "reason": "order_cancelled", "order_id": p_order_id, "order_ref": None})
+                                                   "reserved_change": -res, "stock_after": s["stock"], "reason": "order_cancelled",
+                                                   "order_id": p_order_id, "order_ref": None})
+
+    def _fn_fulfill_stock(self, p_items, p_order_id):
+        for pid, sku_id, qty in self._resolve(p_items, release=True):
+            if sku_id is None:
+                continue
+            if any(f["order_id"] == p_order_id and f["product_id"] == pid and f["sku_id"] == sku_id for f in self.tables["order_stock_fulfilments"]):
+                continue
+            self.tables["order_stock_fulfilments"].append({"order_id": p_order_id, "product_id": pid, "sku_id": sku_id})
+            s = self.row("product_skus", sku_id)
+            res = min(qty, s["reserved_quantity"])
+            if res:
+                s["reserved_quantity"] -= res
+                self.tables["stock_movements"].append({"id": next(self.ids), "sku_id": sku_id, "product_id": pid, "change": 0,
+                                                       "reserved_change": -res, "stock_after": s["stock"], "reason": "order_fulfilled",
+                                                       "order_id": p_order_id, "order_ref": None})
 
     def _fn_sync_product_skus(self, p_product_id):
         p = self.row("products", p_product_id)

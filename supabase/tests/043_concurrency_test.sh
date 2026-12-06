@@ -36,6 +36,7 @@ check "8 of 10 succeeded (4 + 4)" "$(cat $TMP/t2_* | grep -c '^OK')" 8
 check "Red is 0" "$(psqlq -c "SELECT stock FROM product_skus WHERE id = '$RED'")" 0
 check "White is 0" "$(psqlq -c "SELECT stock FROM product_skus WHERE id = '$WHITE'")" 0
 check "product total = sum of SKUs (Sky 4)" "$(psqlq -c "SELECT stock FROM products WHERE id = 20")" 4
+check "Red reserved 4 and White reserved 4 (what the orders hold)" "$(psqlq -c "SELECT sum(reserved_quantity) FROM product_skus WHERE id IN ('$RED','$WHITE')")" 8
 check "history matches stock for every SKU of the product" \
   "$(psqlq -c "SELECT count(*) FROM product_skus s WHERE s.product_id = 20 AND s.stock <> COALESCE((SELECT sum(change) FROM stock_movements m WHERE m.sku_id = s.id), 0)")" 0
 
@@ -66,6 +67,17 @@ for i in 1 2 3 4; do
 done; wait
 check "stock went up by 3 once (10 -> 13)" "$(psqlq -c "SELECT stock FROM product_skus WHERE product_id = 10")" 13
 check "one order_cancelled row" "$(psqlq -c "SELECT count(*) FROM stock_movements WHERE order_id = $OID AND reason = 'order_cancelled'")" 1
+
+echo "Test 6: the same order shipped 4 times at once (reserved released once)"
+psqlq -c "INSERT INTO orders (order_code, merchant_id, total) VALUES ('FUL-1', 5, 1)" >/dev/null
+FID=$(psqlq -c "SELECT id FROM orders WHERE order_code = 'FUL-1'")
+BEFORE=$(psqlq -c "SELECT reserved_quantity FROM product_skus WHERE product_id = 41")
+for i in 1 2 3 4; do
+  psqlq -v ON_ERROR_STOP=1 -c "SELECT fulfill_stock('[{\"product_id\":41,\"quantity\":3}]'::jsonb, $FID)" > $TMP/t6_$i 2>&1 &
+done; wait
+check "reserved went down by 3 once" "$(psqlq -c "SELECT reserved_quantity FROM product_skus WHERE product_id = 41")" "$((BEFORE - 3))"
+check "one order_fulfilled row" "$(psqlq -c "SELECT count(*) FROM stock_movements WHERE order_id = $FID AND reason = 'order_fulfilled'")" 1
+check "available untouched by shipping (30)" "$(psqlq -c "SELECT stock FROM product_skus WHERE product_id = 41")" 30
 
 rm -rf "$TMP"
 if [ $fail = 0 ]; then echo; echo "ALL CONCURRENCY CHECKS PASSED"; else echo; echo "SOME CHECKS FAILED"; exit 1; fi

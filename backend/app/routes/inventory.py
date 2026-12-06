@@ -43,6 +43,9 @@ class StockSettings(BaseModel):
 class SkuUpdate(BaseModel):
     sku_code: str | None = Field(None, min_length=1, max_length=60)
     status: str | None = Field(None, pattern=r"^(active|paused)$")
+    # This item's own low-stock warning level; clear_low_stock_threshold goes back to the product's level
+    low_stock_threshold: int | None = Field(None, ge=0)
+    clear_low_stock_threshold: bool = False
 
 
 class StockAdjust(BaseModel):
@@ -77,10 +80,15 @@ async def _labels(db, product_id: int) -> dict[int, str]:
     return {r["id"]: r["label"] for r in rows}
 
 
-def _sku_view(row: dict, labels: dict[int, str]) -> dict:
+def _sku_view(row: dict, labels: dict[int, str], product_threshold: int | None = None) -> dict:
     ids = [int(x) for x in (row.get("option_key") or "").split(",") if x]
+    threshold = inventory.effective_threshold(row.get("low_stock_threshold"), product_threshold)
     return {
-        "id": row["id"], "sku_code": row["sku_code"], "status": row["status"], "stock": row["stock"],
+        "id": row["id"], "sku_code": row["sku_code"], "status": row["status"],
+        "stock": row["stock"],                                         # = available_quantity (old name kept)
+        "available_quantity": row["stock"], "reserved_quantity": row.get("reserved_quantity") or 0,
+        "low_stock_threshold": row.get("low_stock_threshold"), "effective_low_stock_threshold": threshold,
+        "state": inventory.stock_state(row["stock"], threshold),
         "option_ids": ids, "label": " · ".join(labels.get(i, "?") for i in ids) or None,
         "updated_at": row.get("updated_at"),
     }
@@ -108,8 +116,13 @@ async def get_stock(product_id: int, user: TokenClaims = require_any_admin()):
                 db.from_("product_skus").eq("product_id", product_id).neq("status", "retired")
                 .order("sku_code").select()
             )
-            out["skus"] = [_sku_view(r, labels) for r in rows]
+            out["skus"] = [_sku_view(r, labels, product.get("low_stock_threshold")) for r in rows]
             out["combinations"] = len(rows)
+            active = [s for s in out["skus"] if s["status"] == "active"]
+            out["available_quantity"] = sum(s["available_quantity"] for s in active)
+            out["reserved_quantity"] = sum(s["reserved_quantity"] for s in active)
+            out["low_stock_items"] = sum(1 for s in active if s["state"] == "low")
+            out["out_of_stock_items"] = sum(1 for s in active if s["state"] == "out")
     return out
 
 
@@ -195,6 +208,10 @@ async def update_sku(product_id: int, sku_id: str, body: SkuUpdate, user: TokenC
             data["sku_code"] = code
         if body.status and body.status != sku["status"]:
             data["status"] = body.status
+        if body.low_stock_threshold is not None and body.low_stock_threshold != sku.get("low_stock_threshold"):
+            data["low_stock_threshold"] = body.low_stock_threshold
+        if body.clear_low_stock_threshold and sku.get("low_stock_threshold") is not None:
+            data["low_stock_threshold"] = None
         if data:
             try:
                 await db.from_("product_skus").eq("id", sku_id).update(data)
