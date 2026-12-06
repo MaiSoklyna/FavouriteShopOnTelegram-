@@ -7,7 +7,7 @@ import { useAutoRefresh } from "@/hooks/useAutoRefresh";
 import type { Product, Category, Merchant, AdminUser, AttributeTemplate, AttributeValue, ProductSku } from "@/types";
 import { VariantsEditor, type VariantGroup, type ShopKind } from "@/components/admin/VariantsEditor";
 import { DetailsEditor } from "@/components/admin/DetailsEditor";
-import { StockPanel } from "@/components/admin/StockPanel";
+import { InventoryPanel, AdvancedPanel } from "@/components/admin/StockPanel";
 import { errText } from "@/lib/stock";
 import { EmojiPicker } from "@/components/admin/EmojiPicker";
 import { completeness, filled } from "@/lib/attributes";
@@ -51,6 +51,7 @@ export default function ProductsPage() {
   const [writeOff, setWriteOff] = useState(false);
   const [origStock, setOrigStock] = useState(0);
   const [panelKey, setPanelKey] = useState(0);
+  const [tab, setTab] = useState<"details" | "variants" | "inventory" | "advanced">("details");
   // Product details (attribute templates): all templates for the list's completeness column,
   // the shop's own templates for the form, and the product's chosen template and values
   const [allTemplates, setAllTemplates] = useState<AttributeTemplate[]>([]);
@@ -154,6 +155,7 @@ export default function ProductsPage() {
     setEditId(null); setForm({ ...EMPTY_FORM, merchant_id: isSuperAdmin ? filterShop : 0 });
     setFiles([]); setPreviews([]); setVariants([]); setDetails({ templateId: 0, values: {}, hadTemplate: false });
     setStockMode("stocked"); setDailyLimit(""); setLeadValue(""); setLeadUnit("hours"); setSkus([]); setWriteOff(false); setOrigStock(0);
+    setTab("details");
     setModal(true);
   }
 
@@ -162,6 +164,7 @@ export default function ProductsPage() {
     setPreviews(p.primary_image ? [p.primary_image] : []); setFiles([]); setVariants([]);
     setSkus([]); setWriteOff(false); setOrigStock(p.stock); setPanelKey(k => k + 1);
     setDetails({ templateId: p.attribute_template_id || 0, values: { ...(p.attributes || {}) }, hadTemplate: !!p.attribute_template_id });
+    setTab("details");
     setModal(true);
 
     // Fetch full product with variants
@@ -226,7 +229,8 @@ export default function ProductsPage() {
       if (editId) {
         const body: Record<string, unknown> = { ...(isSuperAdmin ? form : { ...form, merchant_id: undefined }), ...detailPayload };
         // The single stock number only means something for a plain product; with options the stock table is used
-        if (stockReady && (!plainStock || form.stock === origStock)) delete body.stock;
+        // With migration 043 the Inventory tab changes stock (with a reason); the form never sends it
+        if (stockReady || form.stock === origStock) delete body.stock;
         await api.patch(`/products/${editId}`, body);
         // Save the options by comparing old and new (renaming keeps the SKU, deleting retires it)
         await api.put(`/products/${editId}/variants`, stockReady ? { variants, write_off_stock: writeOff } : { variants });
@@ -267,7 +271,7 @@ export default function ProductsPage() {
   const madeToOrder = stockReady && stockMode === "made_to_order";
   // Before migration 043 the single stock number is always shown, as it has always been
   const plainStock = !stockReady || (!madeToOrder && !hasVariantGroups);
-  const stats = { total: products.length, active: products.filter(p => p.is_active).length, oos: products.filter(p => p.stock === 0).length, featured: products.filter(p => p.is_featured).length };
+  const stats = { total: products.length, active: products.filter(p => p.is_active).length, oos: products.filter(p => p.stock_mode !== "made_to_order" && p.stock === 0).length, featured: products.filter(p => p.is_featured).length };
 
   return (
     <div>
@@ -340,7 +344,7 @@ export default function ProductsPage() {
                   )}
                   <td>{p.category_name || "—"}</td>
                   <td><span style={{ fontWeight: 600, fontFamily: "monospace" }}>${p.base_price}</span>{p.compare_price && p.compare_price > p.base_price && <span style={{ fontSize: 11, textDecoration: "line-through", color: "var(--text-muted)", marginLeft: 4 }}>${p.compare_price}</span>}</td>
-                  <td style={{ color: p.stock === 0 ? "var(--danger)" : p.stock < 5 ? "var(--warning)" : "var(--text)", fontWeight: p.stock < 5 ? 600 : 400 }}>{p.stock}</td>
+                  <td style={p.stock_mode === "made_to_order" ? { color: "var(--text-muted)", fontSize: 12 } : { color: p.stock === 0 ? "var(--danger)" : p.stock < 5 ? "var(--warning)" : "var(--text)", fontWeight: p.stock < 5 ? 600 : 400 }}>{p.stock_mode === "made_to_order" ? "Made to order" : p.stock}</td>
                   {allTemplates.length > 0 && <td><DetailsBadge template={p.attribute_template_id ? templateById.get(p.attribute_template_id) : undefined} values={p.attributes} /></td>}
                   <td><div onClick={() => toggleActive(p)} style={{ width: 40, height: 22, borderRadius: 11, background: p.is_active ? "var(--success)" : "#d1d5db", cursor: "pointer", position: "relative", transition: "background 0.2s" }}><div style={{ width: 18, height: 18, borderRadius: "50%", background: "#fff", position: "absolute", top: 2, left: p.is_active ? 20 : 2, transition: "left 0.2s" }} /></div></td>
                   <td><div style={{ display: "flex", gap: 4 }}><button onClick={() => openEdit(p)} title="Edit" aria-label="Edit" style={{ background: "none", border: "none", cursor: "pointer", color: "var(--accent, #103562)", padding: 4 }}><EditIcon size={18} /></button><button onClick={async () => flash((await copyLink(productLink(p.id))) ? "Telegram link copied: share it in your channel or chats" : productLink(p.id), true)} title="Copy Telegram link" aria-label={`Copy Telegram link to ${p.name}`} data-testid={`link-${p.id}`} style={{ background: "none", border: "none", cursor: "pointer", color: "var(--accent, #103562)", padding: 4, fontSize: 15 }}>🔗</button>{can("products.delete") && <button onClick={() => deleteProduct(p.id)} title="Delete" aria-label="Delete" style={{ background: "none", border: "none", cursor: "pointer", color: "#EF4444", padding: 4 }}><DeleteIcon size={18} /></button>}</div></td>
@@ -354,9 +358,16 @@ export default function ProductsPage() {
       {/* Modal */}
       {modal && (
         <div className="modal-overlay" onClick={() => setModal(false)}>
-          <div className="modal-content" style={{ maxWidth: 620, maxHeight: "92vh", overflowY: "auto" }} onClick={e => e.stopPropagation()}>
-            <h2 style={{ fontSize: 18, fontWeight: 700, color: "var(--text)", marginBottom: 16 }}>{editId ? "Edit Product" : "New Product"}</h2>
+          <div className="modal-content" style={{ maxWidth: tab === "inventory" && editId && stockReady ? 940 : 620, maxHeight: "92vh", overflowY: "auto", transition: "max-width .15s" }} onClick={e => e.stopPropagation()}>
+            <h2 style={{ fontSize: 18, fontWeight: 700, color: "var(--text)", marginBottom: 12 }}>{editId ? "Edit Product" : "New Product"}</h2>
+            <div role="tablist" aria-label="Product sections" data-testid="product-tabs" style={{ display: "flex", gap: 2, borderBottom: "1px solid var(--border)", marginBottom: 14, overflowX: "auto" }}>
+              {([["details", "Details"], ["variants", "Variants & choices"], ["inventory", "Inventory"], ["advanced", "Advanced"]] as const).map(([k, l]) => (
+                <button key={k} type="button" role="tab" aria-selected={tab === k} data-testid={`tab-${k}`} onClick={() => setTab(k)}
+                  style={{ background: "none", border: "none", borderBottom: tab === k ? "2px solid var(--accent, #103562)" : "2px solid transparent", padding: "8px 12px", fontSize: 13, fontWeight: tab === k ? 700 : 500, color: tab === k ? "var(--text)" : "var(--text-muted)", cursor: "pointer", whiteSpace: "nowrap" }}>{l}</button>
+              ))}
+            </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+              {tab === "details" && (<>
               <div style={{ display: "grid", gridTemplateColumns: "3fr 1fr", gap: 8 }}>
                 <div><label style={labelS}>Name *</label><input className="admin-input" value={form.name} onChange={e => setForm({ ...form, name: e.target.value })} /></div>
                 <div><label style={labelS}>Icon</label><EmojiPicker value={form.icon_emoji} onChange={v => setForm({ ...form, icon_emoji: v })} /></div>
@@ -381,21 +392,12 @@ export default function ProductsPage() {
                 )}
               </div>
               <div><label style={labelS}>Category</label><select className="admin-input" value={form.category_id} onChange={e => setForm({ ...form, category_id: +e.target.value })}><option value={0}>None</option>{catsFor(isSuperAdmin ? form.merchant_id : 0).map(c => <option key={c.id} value={c.id}>{c.icon_emoji} {c.name}</option>)}</select></div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
                 <div><label style={labelS}>Price ($) *</label><input type="number" step="0.01" className="admin-input" value={form.base_price || ""} disabled={priceLocked(!!editId)} title={priceLocked(!!editId) ? "Only an owner or manager can change prices" : undefined} onChange={e => setForm({ ...form, base_price: +e.target.value })} /></div>
                 <div><label style={labelS}>Compare Price ($)</label><input type="number" step="0.01" className="admin-input" value={form.compare_price || ""} disabled={priceLocked(!!editId)} onChange={e => setForm({ ...form, compare_price: +e.target.value })} /></div>
-              </div>
-              <div><label style={labelS}>Description</label><textarea className="admin-input" rows={3} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                {plainStock ? (
-                  <div><label style={labelS}>Stock *</label><input type="number" className="admin-input" value={form.stock || ""} onChange={e => setForm({ ...form, stock: +e.target.value })} /></div>
-                ) : (
-                  <div><label style={labelS}>Stock</label><div className="admin-input" style={{ background: "var(--bg-secondary)", color: "var(--text-muted)", fontSize: 12 }} data-testid="stock-note">
-                    {madeToOrder ? "Not counted" : editId ? "See the stock table below" : "Set after saving"}</div></div>
-                )}
-                <div><label style={labelS}>SKU</label><input className="admin-input" value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} /></div>
                 <div><label style={labelS}>Delivery (days)</label><input type="number" className="admin-input" value={form.delivery_days} onChange={e => setForm({ ...form, delivery_days: +e.target.value })} /></div>
               </div>
+              <div><label style={labelS}>Description</label><textarea className="admin-input" rows={3} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></div>
               {/* Images */}
               <div>
                 <label style={labelS}>Images</label>
@@ -416,45 +418,62 @@ export default function ProductsPage() {
                         onChange={(templateId, values) => setDetails(d => ({ ...d, templateId, values }))} />}
                 </div>
               )}
-              {/* Stock counting (migration 043) */}
-              {stockReady && !editId && (
-                <div data-testid="stock-mode">
-                  <label style={labelS}>Stock counting</label>
-                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                    {([["stocked", "Counted in stock"], ["made_to_order", "Made to order"]] as const).map(([v, l]) => (
-                      <button key={v} type="button" onClick={() => setStockMode(v)} className={stockMode === v ? "btn-primary" : "btn-outline"} style={{ fontSize: 12 }}>{l}</button>
-                    ))}
-                  </div>
-                  <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
-                    {stockMode === "made_to_order" ? "Cakes, drinks and meals are made when ordered: nothing to count." : "Every size or colour has its own stock. You enter the numbers after saving."}
-                  </p>
-                  {stockMode === "made_to_order" && (
-                    <div style={{ display: "flex", gap: 10, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
-                      <label style={{ fontSize: 12 }}>Daily limit <input type="number" min={1} className="admin-input" placeholder="No limit" style={{ width: 90, height: 30, padding: "4px 8px", marginLeft: 4 }} value={dailyLimit} onChange={e => setDailyLimit(e.target.value)} /></label>
-                      <label style={{ fontSize: 12 }}>Order ahead <input type="number" min={0} step="0.5" className="admin-input" placeholder="none" style={{ width: 80, height: 30, padding: "4px 8px", margin: "0 4px" }} value={leadValue} onChange={e => setLeadValue(e.target.value)} />
-                        <select className="admin-input" style={{ width: 80, height: 30, padding: "4px 6px", fontSize: 12 }} value={leadUnit} onChange={e => setLeadUnit(e.target.value as "hours" | "days")}><option value="hours">hours</option><option value="days">days</option></select></label>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* Variants and choices */}
-              <div>
-                <label style={labelS}>Options customers choose (size, volume, color…)</label>
-                <VariantsEditor value={variants} onChange={setVariants} kind={shopKind} madeToOrder={madeToOrder} skus={skus} onWriteOff={() => setWriteOff(true)} legacyStock={!stockReady} />
-              </div>
-
-              {stockReady && editId && (
-                <div>
-                  <StockPanel key={panelKey} productId={editId} onChanged={load} />
-                  <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>Option changes above are applied when you press Update.</p>
-                </div>
-              )}
-
               <div style={{ display: "flex", gap: 16 }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}><input type="checkbox" checked={form.is_active} onChange={e => setForm({ ...form, is_active: e.target.checked })} /> Active</label>
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}><input type="checkbox" checked={form.is_featured} onChange={e => setForm({ ...form, is_featured: e.target.checked })} /> Featured</label>
               </div>
+              </>)}
+
+              {tab === "variants" && (
+                <VariantsEditor value={variants} onChange={setVariants} kind={shopKind} madeToOrder={madeToOrder} skus={skus} onWriteOff={() => setWriteOff(true)} legacyStock={!stockReady} />
+              )}
+
+              {tab === "inventory" && (<>
+                {/* Before migration 043: the single stock number, as it has always been */}
+                {!stockReady && (
+                  <div style={{ maxWidth: 200 }}><label style={labelS}>Stock *</label><input type="number" className="admin-input" value={form.stock || ""} onChange={e => setForm({ ...form, stock: +e.target.value })} /></div>
+                )}
+                {stockReady && editId && (
+                  <>
+                    <InventoryPanel key={panelKey} productId={editId} onChanged={load} onOpenAdvanced={() => setTab("advanced")} />
+                    {(variants.some(g => g.id == null) || writeOff) && <p style={{ fontSize: 11, color: "var(--text-muted)" }}>Changes to variants apply when you press Update.</p>}
+                  </>
+                )}
+                {stockReady && !editId && (
+                  <div data-testid="stock-mode">
+                    <label style={labelS}>Do you count stock for this product?</label>
+                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {([["stocked", "Yes, count stock"], ["made_to_order", "No, made to order"]] as const).map(([v, l]) => (
+                        <button key={v} type="button" onClick={() => setStockMode(v)} className={stockMode === v ? "btn-primary" : "btn-outline"} style={{ fontSize: 12 }}>{l}</button>
+                      ))}
+                    </div>
+                    <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                      {stockMode === "made_to_order" ? "Cakes, drinks, meals, custom work: made when ordered." : "Every size or colour has its own stock."}
+                    </p>
+                    {stockMode === "stocked" && !hasVariantGroups && (
+                      <div style={{ maxWidth: 200, marginTop: 10 }}><label style={labelS}>Stock *</label><input type="number" className="admin-input" value={form.stock || ""} onChange={e => setForm({ ...form, stock: +e.target.value })} /></div>
+                    )}
+                    {stockMode === "stocked" && hasVariantGroups && <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 10 }}>You enter the stock of each combination after saving.</p>}
+                    {stockMode === "made_to_order" && <p style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 10 }}>Daily limit and order ahead are in the Advanced tab.</p>}
+                  </div>
+                )}
+              </>)}
+
+              {tab === "advanced" && (<>
+                {stockReady && editId && <AdvancedPanel key={panelKey} productId={editId} onChanged={load} />}
+                {stockReady && !editId && stockMode === "made_to_order" && (
+                  <div>
+                    <h4 style={{ fontSize: 13, fontWeight: 700, marginBottom: 6 }}>Made to order</h4>
+                    <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
+                      <label style={{ fontSize: 12 }}>Daily limit <input type="number" min={1} className="admin-input" placeholder="No limit" style={{ width: 90, height: 30, padding: "4px 8px", marginLeft: 4 }} value={dailyLimit} onChange={e => setDailyLimit(e.target.value)} /></label>
+                      <label style={{ fontSize: 12 }}>Order ahead <input type="number" min={0} step="0.5" className="admin-input" placeholder="none" style={{ width: 80, height: 30, padding: "4px 8px", margin: "0 4px" }} value={leadValue} onChange={e => setLeadValue(e.target.value)} />
+                        <select className="admin-input" style={{ width: 80, height: 30, padding: "4px 6px", fontSize: 12 }} value={leadUnit} onChange={e => setLeadUnit(e.target.value as "hours" | "days")}><option value="hours">hours</option><option value="days">days</option></select></label>
+                    </div>
+                  </div>
+                )}
+                {stockReady && !editId && stockMode === "stocked" && <p style={{ fontSize: 12, color: "var(--text-muted)" }}>SKU codes are made automatically once the product is saved. You can look at them here later.</p>}
+                <div style={{ maxWidth: 260 }}><label style={labelS}>Your own product code (optional)</label><input className="admin-input" value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} /></div>
+              </>)}
             </div>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 20 }}>
               <button className="btn-outline" onClick={() => setModal(false)}>Cancel</button>

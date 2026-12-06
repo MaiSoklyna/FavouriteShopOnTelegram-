@@ -36,3 +36,28 @@ export function leadLabel(minutes: number | null | undefined): string {
   const h = minutes / 60;
   return `${Number.isInteger(h) ? h : h.toFixed(1)} hour${h === 1 ? "" : "s"}`;
 }
+
+// ── Shapes returned by GET /products/{id}/stock and the product (migration 043) ──
+
+export interface SkuRow {
+  id: string; sku_code: string; status: "active" | "paused" | "retired"; stock: number;
+  option_ids: number[]; label: string | null;
+}
+
+export interface StockView {
+  id: number; name: string; stock_mode: "stocked" | "made_to_order";
+  daily_limit: number | null; sold_out_today: boolean; low_stock_threshold: number;
+  lead_time_minutes: number | null; shop_default_lead_time_minutes: number | null;
+  sold_today?: number; skus: SkuRow[]; combinations?: number;
+}
+
+/** A saved variant group with its options on sale (not deleted), for the stock views */
+export interface StockGroup {
+  id: number; name: string;
+  options: { id: number; label: string; status: "active" | "paused" }[];
+}
+
+export const REASONS: { v: string; l: string }[] = [
+  { v: "correction", l: "Correction (recount)" }, { v: "restock", l: "Restock (new delivery)" },
+  { v: "damaged", l: "Damaged" }, { v: "lost", l: "Lost" }, { v: "returned", l: "Returned by a customer" },
+];
