@@ -71,16 +71,11 @@ async def _product(db, product_id: int, user: TokenClaims) -> dict:
     return product
 
 
-async def _labels(db, product_id: int) -> dict[int, str]:
-    groups = await db.from_("product_variants").eq("product_id", product_id).select("id")
-    ids = [g["id"] for g in groups]
-    if not ids:
-        return {}
-    rows = await db.from_("product_variant_options").in_("variant_id", ids).select("id,label")
-    return {r["id"]: r["label"] for r in rows}
+async def _labels(db, product_id: int):
+    return await inventory.option_names(db, product_id)
 
 
-def _sku_view(row: dict, labels: dict[int, str], product_threshold: int | None = None) -> dict:
+def _sku_view(row: dict, labels: dict, product_threshold: int | None = None) -> dict:
     ids = [int(x) for x in (row.get("option_key") or "").split(",") if x]
     threshold = inventory.effective_threshold(row.get("low_stock_threshold"), product_threshold)
     return {
@@ -89,7 +84,7 @@ def _sku_view(row: dict, labels: dict[int, str], product_threshold: int | None =
         "available_quantity": row["stock"], "reserved_quantity": row.get("reserved_quantity") or 0,
         "low_stock_threshold": row.get("low_stock_threshold"), "effective_low_stock_threshold": threshold,
         "state": inventory.stock_state(row["stock"], threshold),
-        "option_ids": ids, "label": " · ".join(labels.get(i, "?") for i in ids) or None,
+        "option_ids": ids, "label": inventory.combination_label(ids, labels),
         "updated_at": row.get("updated_at"),
     }
 

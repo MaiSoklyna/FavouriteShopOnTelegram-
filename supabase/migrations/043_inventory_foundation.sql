@@ -20,6 +20,15 @@
 
 BEGIN;
 
+-- Run once only. A second run would write duplicate closing rows and could re-seed SKUs that sold out
+-- since (found in the staging rehearsal). A failed run leaves nothing behind (one transaction), so this
+-- only stops a run on a database where 043 already succeeded. To start over: 043_rollback.sql first.
+DO $$ BEGIN
+  IF to_regclass('public.product_skus') IS NOT NULL THEN
+    RAISE EXCEPTION '043 stopped: it was already applied (product_skus exists). Nothing was changed. Run 043_rollback.sql first only if you really want to start over.';
+  END IF;
+END $$;
+
 -- ═══════════════════════════════════════════════════════════════
 --  0. Before-state, for the verification at the end
 -- ═══════════════════════════════════════════════════════════════

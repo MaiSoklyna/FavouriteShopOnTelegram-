@@ -197,6 +197,22 @@ def cambodia_today() -> str:
     return datetime.now(CAMBODIA).date().isoformat()
 
 
+async def option_names(db, product_id: int) -> dict[int, tuple[tuple[int, int], str]]:
+    """option id -> ((group sort_order, group id), label), for naming combinations like the database does."""
+    groups = await db.from_("product_variants").eq("product_id", product_id).select("id,sort_order")
+    if not groups:
+        return {}
+    order = {g["id"]: (g.get("sort_order") or 0, g["id"]) for g in groups}
+    rows = await db.from_("product_variant_options").in_("variant_id", list(order)).select("id,label,variant_id")
+    return {r["id"]: (order[r["variant_id"]], r["label"]) for r in rows}
+
+
+def combination_label(option_ids: list[int], names: dict[int, tuple[tuple[int, int], str]]) -> str | None:
+    """"M · Pink": the option labels in group order (the same order the database messages use)."""
+    ordered = sorted(option_ids, key=lambda i: names.get(i, ((10**9, i), "?"))[0])
+    return " · ".join(names.get(i, (None, "?"))[1] for i in ordered) or None
+
+
 def effective_threshold(sku_threshold, product_threshold) -> int:
     """The low-stock warning level of an item: its own, else the product's, else 5. 0 = no warning."""
     level = sku_threshold if sku_threshold is not None else product_threshold

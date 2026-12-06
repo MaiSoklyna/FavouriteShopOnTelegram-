@@ -55,9 +55,7 @@ async def _label(db, sku: dict) -> str | None:
     ids = [int(x) for x in (sku.get("option_key") or "").split(",") if x]
     if not ids:
         return None
-    rows = await db.from_("product_variant_options").in_("id", ids).select("id,label")
-    by_id = {r["id"]: r["label"] for r in rows}
-    return " · ".join(by_id.get(i, "?") for i in ids)
+    return inventory.combination_label(ids, await inventory.option_names(db, sku["product_id"]))
 
 
 async def _announce(db, merchant_id: int, crossed: list[dict], order_ref: str | None) -> None:

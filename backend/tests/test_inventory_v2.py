@@ -1001,3 +1001,14 @@ def test_a_plain_product_in_the_list_exposes_its_one_item_for_quick_adjusting():
     rows = [db.row("products", 1), db.row("products", 2)]
     run(products_route._add_stock_badges(db, rows))
     assert rows[0]["sole_sku_id"] == sku["id"] and rows[1]["sole_sku_id"] is None
+
+
+def test_a_combination_is_named_in_group_order_not_option_id_order():
+    """Found in the staging rehearsal: the dashboard said "Pink · M" while the database messages said "M · Pink"."""
+    db = V2Db()
+    db.add_product(7, "Cap")
+    db.add_group(301, 7, "Colour", [(30, "Pink")], sort=1)       # the colour option has the LOWER id ...
+    db.add_group(300, 7, "Size", [(31, "M")], sort=0)            # ... but the size group comes first
+    names = run(inventory.option_names(db, 7))
+    assert inventory.combination_label([30, 31], names) == "M · Pink"
+    assert inventory.combination_label([], names) is None
