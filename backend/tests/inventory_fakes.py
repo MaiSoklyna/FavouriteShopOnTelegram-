@@ -250,6 +250,9 @@ class V2Db:
                 self.add_sku(p_product_id, c, 0); made += 1
         return made
 
+    def _fn_regenerate_sku_codes(self, p_product_id):
+        return 0
+
     def _fn_retire_option(self, p_option_id, p_force=False, p_actor_type="system", p_actor_id=None):
         n = 0
         for s in self.tables["product_skus"]:

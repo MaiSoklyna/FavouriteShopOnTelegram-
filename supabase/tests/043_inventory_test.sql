@@ -70,7 +70,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM product_skus GROUP BY merchant_id, sku_code HAVING count(*) > 1) THEN
     RAISE EXCEPTION 'A7 FAILED: duplicate SKU codes';
   END IF;
-  IF (SELECT sku_code FROM product_skus WHERE product_id = 20 AND option_key = '4') <> '20-RED' THEN
+  IF (SELECT sku_code FROM product_skus WHERE product_id = 20 AND option_key = '4') <> 'PHK-RED' THEN
     RAISE EXCEPTION 'A7 FAILED: Lip Oil Red code is %', (SELECT sku_code FROM product_skus WHERE product_id = 20 AND option_key = '4');
   END IF;
 
@@ -237,9 +237,24 @@ BEGIN
   IF (SELECT id FROM product_skus WHERE product_id = v_prod AND option_key = o_a::text) <> sku_a THEN RAISE EXCEPTION 'D2 FAILED: rename changed the SKU'; END IF;
   IF sku_label(sku_a) <> 'Midnight Black' THEN RAISE EXCEPTION 'D2 FAILED: label is %', sku_label(sku_a); END IF;
 
+  -- D2b codes are made by the system from the names: TST-PNK; they follow a rename while the SKU is unlocked
+  IF (SELECT sku_code FROM product_skus WHERE id = sku_b) <> 'TST-PNK' THEN
+    RAISE EXCEPTION 'D2b FAILED: code is %', (SELECT sku_code FROM product_skus WHERE id = sku_b);
+  END IF;
+  UPDATE product_variant_options SET label = 'Rose' WHERE id = o_b;
+  IF regenerate_sku_codes(v_prod) <> 1 THEN RAISE EXCEPTION 'D2b FAILED: expected exactly one code to change'; END IF;
+  IF (SELECT sku_code FROM product_skus WHERE id = sku_b) <> 'TST-ROS' THEN RAISE EXCEPTION 'D2b FAILED: Rose code'; END IF;
+  -- the restocked SKU (a real movement) kept its code although it was renamed
+  IF (SELECT sku_code FROM product_skus WHERE id = sku_a) <> sku_a_code THEN RAISE EXCEPTION 'D2b FAILED: a locked code changed'; END IF;
+  -- abbreviations
+  IF sku_abbr('S') <> 'S' OR sku_abbr('Red') <> 'RED' OR sku_abbr('Black') <> 'BLC' OR sku_abbr('XL') <> 'XL'
+     OR sku_abbr('T-Shirt') <> 'TSH' OR sku_abbr('') <> 'X' OR sku_abbr('Rose') <> 'ROS' OR sku_abbr('256 GB') <> '256' THEN
+    RAISE EXCEPTION 'D2b FAILED: abbreviations';
+  END IF;
+
   -- D3 the code is locked after the first real movement (restock counts), but editable before
   PERFORM pg_temp.expect_error(format('UPDATE product_skus SET sku_code = %L WHERE id = %L', 'NEW-CODE', sku_a), 'locked', 'D3 code lock');
-  UPDATE product_skus SET sku_code = 'BAG-PINK' WHERE id = sku_b;   -- no movement yet: allowed
+  UPDATE product_skus SET sku_code = 'BAG-PINK' WHERE id = sku_b;   -- no movement yet: still allowed (Advanced settings)
 
   -- D4 deleting an option with stock is refused until written off; then it retires the SKU for good
   PERFORM pg_temp.expect_error(format('SELECT retire_option(%s)', o_a), 'still has 3 in stock', 'D4 refuse with stock');

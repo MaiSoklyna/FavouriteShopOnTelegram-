@@ -4,9 +4,11 @@ import { useState, useEffect, useRef } from "react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/providers/AuthProvider";
 import { useAutoRefresh } from "@/hooks/useAutoRefresh";
-import type { Product, Category, Merchant, AdminUser, AttributeTemplate, AttributeValue } from "@/types";
+import type { Product, Category, Merchant, AdminUser, AttributeTemplate, AttributeValue, ProductSku } from "@/types";
 import { VariantsEditor, type VariantGroup, type ShopKind } from "@/components/admin/VariantsEditor";
 import { DetailsEditor } from "@/components/admin/DetailsEditor";
+import { StockPanel } from "@/components/admin/StockPanel";
+import { errText } from "@/lib/stock";
 import { EmojiPicker } from "@/components/admin/EmojiPicker";
 import { completeness, filled } from "@/lib/attributes";
 import { BrandLoader } from "@/components/ui/Spinner";
@@ -39,6 +41,16 @@ export default function ProductsPage() {
   const [files, setFiles] = useState<File[]>([]);
   const [previews, setPreviews] = useState<string[]>([]);
   const [variants, setVariants] = useState<VariantGroup[]>([]);
+  // Stock (migration 043). `stockReady` = the server knows SKUs / made-to-order; before that the form behaves as it always did.
+  const [stockReady, setStockReady] = useState(false);
+  const [stockMode, setStockMode] = useState<"stocked" | "made_to_order">("stocked");
+  const [dailyLimit, setDailyLimit] = useState("");
+  const [leadValue, setLeadValue] = useState("");
+  const [leadUnit, setLeadUnit] = useState<"hours" | "days">("hours");
+  const [skus, setSkus] = useState<ProductSku[]>([]);
+  const [writeOff, setWriteOff] = useState(false);
+  const [origStock, setOrigStock] = useState(0);
+  const [panelKey, setPanelKey] = useState(0);
   // Product details (attribute templates): all templates for the list's completeness column,
   // the shop's own templates for the form, and the product's chosen template and values
   const [allTemplates, setAllTemplates] = useState<AttributeTemplate[]>([]);
@@ -67,6 +79,11 @@ export default function ProductsPage() {
   }
 
   useEffect(() => { load(); }, []);
+  // The product list has no stock mode; the single product does once migration 043 is applied
+  useEffect(() => {
+    if (stockReady || !products.length) return;
+    api.get<Product>(`/products/${products[0].id}`).then(f => { if (f.stock_mode !== undefined) setStockReady(true); }).catch(() => {});
+  }, [products, stockReady]);
   // From Shop setup: /products?new=1 opens the add-product form straight away
   useEffect(() => {
     if (new URLSearchParams(window.location.search).get("new") === "1") openCreate();
@@ -92,6 +109,11 @@ export default function ProductsPage() {
   // presets follow it, so a skincare shop is offered ml / For / Age instead of clothing sizes
   const kindKey = (shopTemplates.find(t => t.id === details.templateId) ?? shopTemplates[0])?.key?.split("_")[0];
   const shopKind: ShopKind | null = (["fashion", "beauty", "food", "electronics", "home"] as const).find(k => k === kindKey) ?? null;
+  // Food shops sell made to order by default (nothing to count); the shop can switch it
+  useEffect(() => {
+    if (modal && !editId && stockReady && shopKind === "food") setStockMode("made_to_order");
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [modal, editId, stockReady, shopKind]);
   // Brand (and other text) values this shop already uses, offered as suggestions
   const suggestions: Record<string, string[]> = {};
   for (const p of products) for (const [k, v] of Object.entries(p.attributes || {})) {
@@ -130,29 +152,44 @@ export default function ProductsPage() {
 
   function openCreate() {
     setEditId(null); setForm({ ...EMPTY_FORM, merchant_id: isSuperAdmin ? filterShop : 0 });
-    setFiles([]); setPreviews([]); setVariants([]); setDetails({ templateId: 0, values: {}, hadTemplate: false }); setModal(true);
+    setFiles([]); setPreviews([]); setVariants([]); setDetails({ templateId: 0, values: {}, hadTemplate: false });
+    setStockMode("stocked"); setDailyLimit(""); setLeadValue(""); setLeadUnit("hours"); setSkus([]); setWriteOff(false); setOrigStock(0);
+    setModal(true);
   }
 
   async function openEdit(p: Product) {
     setEditId(p.id); setForm({ name: p.name, description: p.description || "", base_price: p.base_price, compare_price: p.compare_price || 0, stock: p.stock, sku: p.sku || "", icon_emoji: p.icon_emoji || "", delivery_days: p.delivery_days || 3, category_id: p.category_id || 0, merchant_id: p.merchant_id, is_active: p.is_active, is_featured: p.is_featured || false });
     setPreviews(p.primary_image ? [p.primary_image] : []); setFiles([]); setVariants([]);
+    setSkus([]); setWriteOff(false); setOrigStock(p.stock); setPanelKey(k => k + 1);
     setDetails({ templateId: p.attribute_template_id || 0, values: { ...(p.attributes || {}) }, hadTemplate: !!p.attribute_template_id });
     setModal(true);
 
     // Fetch full product with variants
     try {
       const full = await api.get<Product & { variants?: any[] }>(`/products/${p.id}`);
+      const ready = full.stock_mode !== undefined;
+      if (ready) { setStockReady(true); setStockMode(full.stock_mode!); setSkus(full.skus || []); }
       const groups: VariantGroup[] = (full.variants || []).map((v: any) => ({
+        id: v.id,
         group_name: v.group_name,
         type: v.type,
         sort_order: v.sort_order || 0,
-        options: (v.options || []).map((o: any) => ({
+        kind: v.kind || "variant",
+        selection: v.selection || "single",
+        required: v.required ?? true,
+        min_select: v.min_select ?? null,
+        max_select: v.max_select ?? null,
+        max_length: v.max_length ?? null,
+        options: (v.options || []).filter((o: any) => o.status !== "retired").map((o: any) => ({
+          id: o.id,
           label: o.label,
           hex_color: o.hex_color || null,
           price_adjust: Number(o.price_adjust) || 0,
           stock_adjust: Number(o.stock_adjust) || 0,
           is_popular: !!o.is_popular,
           sort_order: o.sort_order || 0,
+          status: o.status === "paused" ? "paused" : "active",
+          lead_time_minutes: o.lead_time_minutes ?? null,
         })),
       }));
       setVariants(groups);
@@ -175,6 +212,10 @@ export default function ProductsPage() {
         if (!o.label.trim()) { flash(`Each ${g.type} option needs a label`, false); return; }
       }
     }
+    // A stocked product needs its options complete; a text answer has none
+    for (const g of variants) {
+      if (g.selection !== "text" && g.options.length === 0) { flash(`Add at least one option to “${g.group_name}” or delete the group`, false); return; }
+    }
     setSaving(true);
     // Details are sent only once the templates exist (migration 036); 0 clears a template
     const detailPayload = allTemplates.length && (details.templateId || details.hadTemplate)
@@ -183,11 +224,23 @@ export default function ProductsPage() {
     try {
       let productId = editId;
       if (editId) {
-        await api.patch(`/products/${editId}`, { ...(isSuperAdmin ? form : { ...form, merchant_id: undefined }), ...detailPayload });
-        // Replace variants on edit
-        await api.put(`/products/${editId}/variants`, { variants });
+        const body: Record<string, unknown> = { ...(isSuperAdmin ? form : { ...form, merchant_id: undefined }), ...detailPayload };
+        // The single stock number only means something for a plain product; with options the stock table is used
+        if (stockReady && (!plainStock || form.stock === origStock)) delete body.stock;
+        await api.patch(`/products/${editId}`, body);
+        // Save the options by comparing old and new (renaming keeps the SKU, deleting retires it)
+        await api.put(`/products/${editId}/variants`, stockReady ? { variants, write_off_stock: writeOff } : { variants });
       } else {
-        const p = await api.post<Product>("/products", { ...form, variants, ...detailPayload });
+        const extra: Record<string, unknown> = {};
+        if (stockReady) {
+          extra.stock_mode = stockMode;
+          if (stockMode === "made_to_order") {
+            if (Number(dailyLimit) >= 1) extra.daily_limit = Number(dailyLimit);
+            if (leadValue.trim() && Number(leadValue) >= 0) extra.lead_time_minutes = Math.round(Number(leadValue) * (leadUnit === "days" ? 1440 : 60));
+          }
+          if (stockMode === "made_to_order" || variants.some(g => (g.kind ?? "variant") === "variant")) extra.stock = 0;
+        }
+        const p = await api.post<Product>("/products", { ...form, ...extra, variants, ...detailPayload });
         productId = p.id;
       }
       // Upload images
@@ -196,7 +249,7 @@ export default function ProductsPage() {
         await api.upload(`/products/${productId}/images`, fd);
       }
       flash(editId ? "Updated!" : "Created!"); setModal(false); load();
-    } catch (e: any) { flash(e.detail || "Error saving", false); }
+    } catch (e: any) { flash(errText(e, "Error saving"), false); }
     setSaving(false);
   }
 
@@ -209,6 +262,11 @@ export default function ProductsPage() {
     await api.delete(`/products/${id}`); flash("Deleted"); load();
   }
 
+  // Is this a plain product (one item, one stock number), or does it have options / is it made to order?
+  const hasVariantGroups = variants.some(g => (g.kind ?? "variant") === "variant");
+  const madeToOrder = stockReady && stockMode === "made_to_order";
+  // Before migration 043 the single stock number is always shown, as it has always been
+  const plainStock = !stockReady || (!madeToOrder && !hasVariantGroups);
   const stats = { total: products.length, active: products.filter(p => p.is_active).length, oos: products.filter(p => p.stock === 0).length, featured: products.filter(p => p.is_featured).length };
 
   return (
@@ -329,7 +387,12 @@ export default function ProductsPage() {
               </div>
               <div><label style={labelS}>Description</label><textarea className="admin-input" rows={3} value={form.description} onChange={e => setForm({ ...form, description: e.target.value })} /></div>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8 }}>
-                <div><label style={labelS}>Stock *</label><input type="number" className="admin-input" value={form.stock || ""} onChange={e => setForm({ ...form, stock: +e.target.value })} /></div>
+                {plainStock ? (
+                  <div><label style={labelS}>Stock *</label><input type="number" className="admin-input" value={form.stock || ""} onChange={e => setForm({ ...form, stock: +e.target.value })} /></div>
+                ) : (
+                  <div><label style={labelS}>Stock</label><div className="admin-input" style={{ background: "var(--bg-secondary)", color: "var(--text-muted)", fontSize: 12 }} data-testid="stock-note">
+                    {madeToOrder ? "Not counted" : editId ? "See the stock table below" : "Set after saving"}</div></div>
+                )}
                 <div><label style={labelS}>SKU</label><input className="admin-input" value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} /></div>
                 <div><label style={labelS}>Delivery (days)</label><input type="number" className="admin-input" value={form.delivery_days} onChange={e => setForm({ ...form, delivery_days: +e.target.value })} /></div>
               </div>
@@ -353,11 +416,40 @@ export default function ProductsPage() {
                         onChange={(templateId, values) => setDetails(d => ({ ...d, templateId, values }))} />}
                 </div>
               )}
-              {/* Variants */}
+              {/* Stock counting (migration 043) */}
+              {stockReady && !editId && (
+                <div data-testid="stock-mode">
+                  <label style={labelS}>Stock counting</label>
+                  <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    {([["stocked", "Counted in stock"], ["made_to_order", "Made to order"]] as const).map(([v, l]) => (
+                      <button key={v} type="button" onClick={() => setStockMode(v)} className={stockMode === v ? "btn-primary" : "btn-outline"} style={{ fontSize: 12 }}>{l}</button>
+                    ))}
+                  </div>
+                  <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>
+                    {stockMode === "made_to_order" ? "Cakes, drinks and meals are made when ordered: nothing to count." : "Every size or colour has its own stock. You enter the numbers after saving."}
+                  </p>
+                  {stockMode === "made_to_order" && (
+                    <div style={{ display: "flex", gap: 10, marginTop: 8, flexWrap: "wrap", alignItems: "center" }}>
+                      <label style={{ fontSize: 12 }}>Daily limit <input type="number" min={1} className="admin-input" placeholder="No limit" style={{ width: 90, height: 30, padding: "4px 8px", marginLeft: 4 }} value={dailyLimit} onChange={e => setDailyLimit(e.target.value)} /></label>
+                      <label style={{ fontSize: 12 }}>Order ahead <input type="number" min={0} step="0.5" className="admin-input" placeholder="none" style={{ width: 80, height: 30, padding: "4px 8px", margin: "0 4px" }} value={leadValue} onChange={e => setLeadValue(e.target.value)} />
+                        <select className="admin-input" style={{ width: 80, height: 30, padding: "4px 6px", fontSize: 12 }} value={leadUnit} onChange={e => setLeadUnit(e.target.value as "hours" | "days")}><option value="hours">hours</option><option value="days">days</option></select></label>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Variants and choices */}
               <div>
                 <label style={labelS}>Options customers choose (size, volume, color…)</label>
-                <VariantsEditor value={variants} onChange={setVariants} kind={shopKind} />
+                <VariantsEditor value={variants} onChange={setVariants} kind={shopKind} madeToOrder={madeToOrder} skus={skus} onWriteOff={() => setWriteOff(true)} legacyStock={!stockReady} />
               </div>
+
+              {stockReady && editId && (
+                <div>
+                  <StockPanel key={panelKey} productId={editId} onChanged={load} />
+                  <p style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>Option changes above are applied when you press Update.</p>
+                </div>
+              )}
 
               <div style={{ display: "flex", gap: 16 }}>
                 <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13, cursor: "pointer" }}><input type="checkbox" checked={form.is_active} onChange={e => setForm({ ...form, is_active: e.target.checked })} /> Active</label>

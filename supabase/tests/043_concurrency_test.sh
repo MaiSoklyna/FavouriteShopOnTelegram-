@@ -29,8 +29,8 @@ check "product total is 0" "$(psqlq -c "SELECT stock FROM products WHERE id = 11
 
 echo "Test 2: ten buyers across two SKUs of one product (4 Red, 4 White, 4 Sky)"
 psqlq -c "SELECT adjust_stock(id, p_new_count => 4, p_reason => 'correction') FROM product_skus WHERE product_id = 20" >/dev/null
-RED=$(psqlq -c "SELECT id FROM product_skus WHERE product_id = 20 AND sku_code = '20-RED'")
-WHITE=$(psqlq -c "SELECT id FROM product_skus WHERE product_id = 20 AND sku_code = '20-WHI'")
+RED=$(psqlq -c "SELECT id FROM product_skus WHERE product_id = 20 AND sku_code = 'PHK-RED'")
+WHITE=$(psqlq -c "SELECT id FROM product_skus WHERE product_id = 20 AND sku_code = 'PHK-WHT'")
 for i in 1 2 3 4 5; do buy 20 1 ", \"sku_id\": \"$RED\"" > $TMP/t2_r$i & buy 20 1 ", \"sku_id\": \"$WHITE\"" > $TMP/t2_w$i & done; wait
 check "8 of 10 succeeded (4 + 4)" "$(cat $TMP/t2_* | grep -c '^OK')" 8
 check "Red is 0" "$(psqlq -c "SELECT stock FROM product_skus WHERE id = '$RED'")" 0

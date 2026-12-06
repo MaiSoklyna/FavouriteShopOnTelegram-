@@ -98,6 +98,8 @@ async def list_products(
         columns = ("id,merchant_id,category_id,name,description,base_price,"
                    "compare_price,stock,sku,icon_emoji,rating_avg,review_count,"
                    "is_featured,is_active,primary_image,created_at")
+        if await inventory.sku_ready(db):
+            columns += ",stock_mode,daily_limit,sold_out_until,low_stock_threshold"   # made-to-order products are not "out of stock"
         try:
             # Product details (migration 036) let the dashboard show how complete each product is
             products = await q.select(columns + ",attribute_template_id,attributes")
@@ -359,6 +361,9 @@ async def update_product(
         if data:
             await db.from_("products").eq("id", product_id).update(data)
             await _log_product_update(db, user, existing, data, details_log)
+            if "name" in data and data["name"] != existing.get("name") and await inventory.sku_ready(db):
+                # SKU codes start with the product name: the ones not yet used on an order follow the new name
+                await option_groups.rpc_or_bad_request(db, "regenerate_sku_codes", {"p_product_id": product_id})
         if data.get("is_active"):
             await shop_setup.refresh(db, existing.get("merchant_id"))
 

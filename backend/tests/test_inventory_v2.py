@@ -701,3 +701,11 @@ def test_the_bots_in_chat_checkout_is_retired(monkeypatch):
     button = sent[0][1]["reply_markup"].inline_keyboard[0][0]
     assert button.text == "Open the shop" and "/shop/cart" in (button.url or button.web_app.url)
     assert run(bot_cart.handle_checkout_text(update, SimpleNamespace(user_data={"checkout_state": "waiting_address"}))) is None
+
+
+def test_codes_are_refreshed_by_the_system_after_options_are_saved():
+    db = tee_shop()
+    groups = [grp("Size", [opt("Medium", 10), opt("L", 11)], id=100), grp("Colour", [opt("Pink", 12), opt("Blue", 13)], id=101, sort=1),
+              grp("Gift wrap", [opt("Yes", 14)], id=102, kind="choice", sort=2)]
+    run(option_groups.save(db, 1, groups))
+    assert ("regenerate_sku_codes", {"p_product_id": 1}) in db.rpc_calls

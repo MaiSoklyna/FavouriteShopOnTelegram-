@@ -170,6 +170,17 @@ export interface Product {
   images?: ProductImage[];
   variants?: VariantGroup[];
   has_variants?: boolean;
+  /** Stock (migration 043). "made_to_order" products are not counted; stocked ones have `skus`. */
+  stock_mode?: StockMode;
+  daily_limit?: number | null;
+  sold_out_until?: string | null;
+  lead_time_minutes?: number | null;
+  low_stock_threshold?: number;
+  unit?: string;
+  /** Made to order: how many were ordered today (Cambodia time) */
+  sold_today?: number;
+  /** Stocked: one per combination of the variant options (shop staff also get `sku_code`) */
+  skus?: ProductSku[];
   /** Product details (migration 036) */
   attribute_template_id?: number | null;
   attributes?: Record<string, AttributeValue>;
@@ -233,12 +244,32 @@ export interface ProductImage {
   sort_order: number;
 }
 
+export type StockMode = "stocked" | "made_to_order";
+
 export interface VariantGroup {
   id: number;
   group_name: string;
   type: string;
   sort_order: number;
+  /** variant = stock per combination (size, colour); choice = never counted (flavour, sugar, a cake message) */
+  kind?: "variant" | "choice";
+  selection?: "single" | "multi" | "text";
+  required?: boolean;
+  min_select?: number | null;
+  max_select?: number | null;
+  max_length?: number | null;
   options: VariantOption[];
+}
+
+/** One combination of variant options: its own stock (migration 043) */
+export interface ProductSku {
+  id: string;
+  /** ids of the variant options that make this combination ([] for a product without options) */
+  option_ids: number[];
+  status: "active" | "paused" | "retired";
+  stock: number;
+  /** only for the shop's own staff */
+  sku_code?: string;
 }
 
 export interface VariantOption {
@@ -250,6 +281,9 @@ export interface VariantOption {
   is_popular: boolean;
   is_active: boolean;
   sort_order: number;
+  /** active / paused (not sold for now). Deleted options are not returned. */
+  status?: "active" | "paused" | "retired";
+  lead_time_minutes?: number | null;
 }
 
 // ── Category ───────────────────────────────────────────────────

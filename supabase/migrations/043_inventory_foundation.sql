@@ -202,6 +202,61 @@ LANGUAGE sql STABLE AS $$
            GROUP BY v.id HAVING count(o.id) > 0) g
 $$;
 
+-- SKU codes are made by the system, never typed: <PRODUCT>-<OPTION>-<OPTION>, e.g. TSH-RED-S.
+-- A part is the text itself when it has up to 3 letters/digits ("S", "XL", "RED"); longer text keeps its
+-- first letter and the next consonants, 3 characters in all ("Black" -> BLC, "Midnight" -> MDN, "Rose" -> ROS).
+CREATE OR REPLACE FUNCTION sku_abbr(p_text text) RETURNS text
+LANGUAGE sql IMMUTABLE AS $$
+  SELECT COALESCE(NULLIF(
+    CASE WHEN length(clean) <= 3 THEN clean
+         WHEN length(skeleton) >= 3 THEN left(skeleton, 3)
+         ELSE left(clean, 3) END, ''), 'X')
+  FROM (SELECT clean, left(clean, 1) || regexp_replace(substr(clean, 2), '[AEIOU]', '', 'g') AS skeleton
+          FROM (SELECT upper(regexp_replace(COALESCE(p_text, ''), '[^A-Za-z0-9]', '', 'g')) AS clean) c) k
+$$;
+
+-- The code a SKU should have right now (before any "-2" for a clash)
+CREATE OR REPLACE FUNCTION sku_base_code(p_product_id bigint, p_option_key text) RETURNS text
+LANGUAGE sql STABLE AS $$
+  SELECT array_to_string(
+           ARRAY[sku_abbr((SELECT name FROM products WHERE id = p_product_id))]
+           || COALESCE((SELECT array_agg(sku_abbr(o.label) ORDER BY g.sort_order, g.id)
+                          FROM unnest(string_to_array(NULLIF(p_option_key, ''), ',')) AS k(oid)
+                          JOIN product_variant_options o ON o.id = k.oid::integer
+                          JOIN product_variants g ON g.id = o.variant_id), ARRAY[]::text[]), '-')
+$$;
+
+-- first free code for a shop: the base, else base-2, base-3 ... (retired SKUs keep theirs, so a code is never reused)
+CREATE OR REPLACE FUNCTION sku_free_code(p_merchant bigint, p_base text, p_except uuid DEFAULT NULL) RETURNS text
+LANGUAGE plpgsql STABLE AS $$
+DECLARE v_code text := p_base; v_n integer := 1;
+BEGIN
+  WHILE EXISTS (SELECT 1 FROM product_skus WHERE merchant_id = p_merchant AND sku_code = v_code
+                   AND (p_except IS NULL OR id <> p_except)) LOOP
+    v_n := v_n + 1; v_code := p_base || '-' || v_n;
+  END LOOP;
+  RETURN v_code;
+END $$;
+
+-- After options are added, renamed or removed (or the product is renamed): refresh the codes of the SKUs
+-- that are still unlocked. A SKU is locked once it has a stock movement (other than the opening / closing row)
+-- or an order: its code is printed on orders and labels, so it stays. Returns how many codes changed.
+CREATE OR REPLACE FUNCTION regenerate_sku_codes(p_product_id bigint) RETURNS integer
+LANGUAGE plpgsql AS $$
+DECLARE s record; v_new text; n integer := 0;
+BEGIN
+  FOR s IN SELECT * FROM product_skus WHERE product_id = p_product_id AND status <> 'retired' ORDER BY created_at, sku_code LOOP
+    CONTINUE WHEN EXISTS (SELECT 1 FROM stock_movements m WHERE m.sku_id = s.id AND m.reason NOT IN ('opening_balance', 'closing_balance'))
+               OR EXISTS (SELECT 1 FROM order_items i WHERE i.sku_id = s.id);
+    v_new := sku_free_code(s.merchant_id, sku_base_code(p_product_id, s.option_key), s.id);
+    IF v_new <> s.sku_code THEN
+      UPDATE product_skus SET sku_code = v_new, updated_at = now() WHERE id = s.id;
+      n := n + 1;
+    END IF;
+  END LOOP;
+  RETURN n;
+END $$;
+
 -- Creates the SKUs that are missing for a stocked product. Existing SKUs are never touched.
 -- Returns how many were created. Refuses more than 100 combinations.
 CREATE OR REPLACE FUNCTION sync_product_skus(p_product_id bigint) RETURNS integer
@@ -210,7 +265,7 @@ DECLARE
   v_merchant bigint; v_mode text; v_stock integer; v_pid text := p_product_id::text;
   v_groups integer; v_empty integer; v_combos integer; v_made integer := 0;
   v_first boolean;
-  r record; v_key text; v_base text; v_code text; v_n integer; v_new uuid; v_seed integer;
+  r record; v_key text; v_code text; v_new uuid; v_seed integer;
 BEGIN
   SELECT merchant_id, stock_mode, stock INTO v_merchant, v_mode, v_stock FROM products WHERE id = p_product_id FOR UPDATE;
   IF NOT FOUND THEN RAISE EXCEPTION 'Product % not found', p_product_id USING ERRCODE = 'P0001'; END IF;
@@ -250,12 +305,7 @@ BEGIN
       CONTINUE;
     END IF;
 
-    -- <product id>-<abbreviations>; "-2", "-3" ... if that code was EVER used in this shop (retired included)
-    v_base := v_pid || COALESCE(NULLIF('-' || array_to_string(r.abbr, '-'), '-'), '');
-    v_code := v_base; v_n := 1;
-    WHILE EXISTS (SELECT 1 FROM product_skus WHERE merchant_id = v_merchant AND sku_code = v_code) LOOP
-      v_n := v_n + 1; v_code := v_base || '-' || v_n;
-    END LOOP;
+    v_code := sku_free_code(v_merchant, sku_base_code(p_product_id, v_key));
 
     -- the first SKU of a product without options starts with the product's current stock
     v_seed := CASE WHEN v_first AND v_groups = 0 THEN GREATEST(v_stock, 0) ELSE 0 END;
@@ -711,6 +761,7 @@ REVOKE ALL ON FUNCTION attach_stock_order(text, bigint)         FROM PUBLIC, ano
 REVOKE ALL ON FUNCTION retire_option(integer, boolean, text, bigint) FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION sync_product_skus(bigint)                FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION recount_product_stock(bigint)            FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION regenerate_sku_codes(bigint)             FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON FUNCTION resolve_stock_lines(jsonb, boolean)     FROM PUBLIC, anon, authenticated;
 REVOKE ALL ON TABLE product_skus, stock_movements, product_daily_sales, order_stock_releases FROM anon, authenticated;
 
@@ -718,7 +769,7 @@ DO $$ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN
     GRANT EXECUTE ON FUNCTION reserve_stock(jsonb, text), release_stock(jsonb, bigint),
       adjust_stock(uuid, integer, integer, text, text, bigint, text), attach_stock_order(text, bigint),
-      retire_option(integer, boolean, text, bigint), sync_product_skus(bigint), recount_product_stock(bigint),
+      retire_option(integer, boolean, text, bigint), sync_product_skus(bigint), recount_product_stock(bigint), regenerate_sku_codes(bigint),
       resolve_stock_lines(jsonb, boolean) TO service_role;
     GRANT ALL ON TABLE product_skus, stock_movements, product_daily_sales, order_stock_releases TO service_role;
   END IF;

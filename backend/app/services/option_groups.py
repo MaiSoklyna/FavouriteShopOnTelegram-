@@ -199,4 +199,6 @@ async def save(db, product_id: int, groups, *, write_off_stock: bool = False, ac
     if stock_mode == "stocked":
         created = await rpc_or_bad_request(db, "sync_product_skus", {"p_product_id": product_id})
     summary["skus_created"] = created or 0
+    # SKU codes are made by the system: renamed or added options refresh the codes that are not locked yet
+    summary["codes_changed"] = await rpc_or_bad_request(db, "regenerate_sku_codes", {"p_product_id": product_id}) or 0
     return summary
