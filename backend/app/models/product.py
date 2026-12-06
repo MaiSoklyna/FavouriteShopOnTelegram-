@@ -11,18 +11,31 @@ from pydantic import BaseModel, Field, field_validator
 
 
 class VariantOptionCreate(BaseModel):
+    # `id` = an option that already exists: it keeps its identity (and its SKUs) when saved again.
+    # Without an id it is a new option.
+    id: int | None = None
     label: str = Field(..., min_length=1, max_length=100)
     hex_color: str | None = None
     price_adjust: float = 0.00
-    stock_adjust: int = 0
+    stock_adjust: int = 0          # before migration 043 only; stock now lives on the SKUs
     is_popular: bool = False
     sort_order: int = 0
+    status: str = Field("active", pattern=r"^(active|paused)$")
+    lead_time_minutes: int | None = Field(None, ge=0)
 
 
 class VariantGroupCreate(BaseModel):
+    id: int | None = None
     group_name: str = Field(..., min_length=1, max_length=100)
-    type: str = Field("custom", pattern=r"^(size|color|weight|custom)$")
+    type: str = Field("custom", pattern=r"^(size|color|weight|storage|custom)$")
     sort_order: int = 0
+    # variant = stock per combination (size, colour); choice = no stock (flavour, sugar, a cake message)
+    kind: str = Field("variant", pattern=r"^(variant|choice)$")
+    selection: str = Field("single", pattern=r"^(single|multi|text)$")
+    required: bool = True
+    min_select: int | None = Field(None, ge=0)
+    max_select: int | None = Field(None, ge=1)
+    max_length: int | None = Field(None, ge=1, le=500)
     options: list[VariantOptionCreate] = []
 
 
@@ -35,6 +48,8 @@ class VariantOptionResponse(BaseModel):
     is_popular: bool
     is_active: bool
     sort_order: int
+    status: str = "active"
+    lead_time_minutes: int | None = None
 
 
 class VariantGroupResponse(BaseModel):
@@ -42,6 +57,9 @@ class VariantGroupResponse(BaseModel):
     group_name: str
     type: str
     sort_order: int
+    kind: str = "variant"
+    selection: str = "single"
+    required: bool = True
     options: list[VariantOptionResponse] = []
 
 
@@ -83,6 +101,10 @@ class ProductCreate(BaseModel):
     # Product details (migration 036): the template and its values, {"skin_type": ["oily"], ...}
     attribute_template_id: int | None = None
     attributes: dict | None = None
+    # Stock settings (migration 043). Empty = the shop type's default (Food & Beverage: made to order)
+    stock_mode: str | None = Field(None, pattern=r"^(stocked|made_to_order)$")
+    daily_limit: int | None = Field(None, ge=1)
+    lead_time_minutes: int | None = Field(None, ge=0)
 
     _category_zero = field_validator("category_id", "merchant_id", "attribute_template_id")(_zero_is_none)
 

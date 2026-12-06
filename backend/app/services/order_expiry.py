@@ -202,8 +202,7 @@ async def expire_order(db, order: dict, *, now: datetime | None = None) -> bool:
         if not claimed:
             return False
 
-        items = await db.from_("order_items").eq("order_id", order_id).select("product_id,quantity,selected_variants")
-        await inventory.release_stock(db, items)
+        await inventory.release_for_order(db, order_id)
         await coupons.release_for_order(db, order_id)
 
         await audit.record(

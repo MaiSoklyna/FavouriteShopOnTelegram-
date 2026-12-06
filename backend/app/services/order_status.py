@@ -45,8 +45,7 @@ async def change_status(
 
     if new_status == "cancelled":
         # A cancelled order no longer holds stock
-        items = await db.from_("order_items").eq("order_id", order_id).select("product_id,quantity,selected_variants")
-        await inventory.release_stock(db, items)
+        await inventory.release_for_order(db, order_id)
         await coupons.release_for_order(db, order_id)
         await loyalty.on_order_cancelled(db, order_id)  # points it had earned go back
         # Paid online? The customer is owed the money back (no-op for unpaid and cash orders)

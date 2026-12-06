@@ -41,6 +41,7 @@ from app.routes import (
     payments,
     payment_methods,
     payments_stripe,
+    inventory,
     products,
     promos,
     promotions,
@@ -121,6 +122,7 @@ app.include_router(merchant_dashboard.router, prefix="/api")
 
 # Products & categories (browse + admin CRUD + image upload)
 app.include_router(products.router, prefix="/api")
+app.include_router(inventory.router, prefix="/api")      # SKUs, stock settings, stock history (migration 043)
 app.include_router(banners.router, prefix="/api")
 app.include_router(promotions.router, prefix="/api")
 app.include_router(collections.router, prefix="/api")

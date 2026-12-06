@@ -9,7 +9,7 @@ from __future__ import annotations
 import hmac
 import logging
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 
 import httpx
@@ -155,6 +155,19 @@ async def place_order(request_body: dict, user: TokenClaims = require_role(Role.
             order_data["merchant_discount_amount"] = float(merchant_discount)
             order_data["platform_discount_amount"] = float(platform_discount)
 
+        # ── Preparation time (migration 043): the order is ready after its longest line ──
+        stock_v2 = await inventory.sku_ready(db)
+        if stock_v2:
+            shop_row = await db.from_("merchants").eq("id", merchant_id).select_one("id,default_lead_time_minutes")
+            longest = 0
+            for item in items:
+                prod = await db.from_("products").eq("id", item["product_id"]).select_one("id,lead_time_minutes")
+                option_ids = [sv["option_id"] for sv in (item.get("selected_variants") or []) if isinstance(sv, dict) and sv.get("option_id")]
+                item["_lead_minutes"] = await inventory.line_lead_minutes(db, prod or {}, shop_row, option_ids)
+                longest = max(longest, item["_lead_minutes"])
+            if longest > 0:
+                order_data["earliest_ready_at"] = (now + timedelta(minutes=longest)).isoformat()
+
         # ── Take the stock first, atomically, before anything else exists ──
         # One database call takes every line or none: the last unit can only go to one
         # buyer, and a sold-out item stops the order here instead of after it is created.
@@ -162,7 +175,7 @@ async def place_order(request_body: dict, user: TokenClaims = require_role(Role.
         # used up stops the order here, before stock is taken
         coupon_claim = await coupons.claim_use(db, promo, user_id, discount) if promo else None
         try:
-            await inventory.reserve_stock(db, items)
+            await inventory.reserve_stock(db, items, order_ref=order_code)
         except Exception:
             await coupons.release_use(db, coupon_claim)
             raise
@@ -171,6 +184,7 @@ async def place_order(request_body: dict, user: TokenClaims = require_role(Role.
             rows = await _insert_order(db, order_data)
             order = rows[0]
             order_id = order["id"]
+            await inventory.attach_order(db, order_code, order_id)   # link the stock history to the order
 
             # Cash on delivery: the shop collects the customer's money, so the platform
             # owes it the platform-funded part of the discount (QR orders get this when paid).
@@ -192,7 +206,7 @@ async def place_order(request_body: dict, user: TokenClaims = require_role(Role.
                 if not product:
                     continue
 
-                await db.from_("order_items").insert({
+                line = {
                     "order_id": order_id,
                     "product_id": item["product_id"],
                     "product_name": product.get("name", "Unknown"),
@@ -201,14 +215,23 @@ async def place_order(request_body: dict, user: TokenClaims = require_role(Role.
                     "quantity": item["quantity"],
                     "unit_price": item.get("unit_price", product["base_price"]),
                     "subtotal": round(item.get("unit_price", product["base_price"]) * item["quantity"], 2),
-                })
+                }
+                if stock_v2:
+                    # The SKU this line took stock from: its code is printed on the order (migration 043)
+                    sku = await _line_sku(db, item)
+                    if sku:
+                        line["sku_id"], line["product_sku"] = sku["id"], sku["sku_code"]
+                    if item.get("choices"):
+                        line["choices"] = item["choices"]
+                    line["lead_time_minutes"] = item.get("_lead_minutes") or 0
+                await db.from_("order_items").insert(line)
 
             if promo:
                 await coupons.finish_use(db, coupon_claim, promo, user_id, order_id, discount)
 
         except Exception:
             # Nothing may keep stock or a coupon use for an order that does not exist
-            await inventory.release_stock(db, items)
+            await inventory.release_stock(db, items, order_id=order_id)
             await coupons.release_use(db, coupon_claim)
             if order_id is not None:
                 try:
@@ -418,8 +441,7 @@ async def cancel_order(order_id: int, user: TokenClaims = require_role(Role.USER
         claimed = await db.from_("orders").eq("id", order_id).eq("status", "pending").update({"status": "cancelled"})
         if not claimed:
             raise BadRequestError("Only pending orders can be cancelled")
-        items = await db.from_("order_items").eq("order_id", order_id).select("product_id,quantity,selected_variants")
-        await inventory.release_stock(db, items)
+        await inventory.release_for_order(db, order_id)
         await coupons.release_for_order(db, order_id)
         await refunds.request(db, order, "order_cancelled", actor_type="user", actor_id=str(db_user["id"]))
         await notify.order_status_changed(db, order_id, "cancelled", by_customer=True)
@@ -645,6 +667,15 @@ def discount_parts(discount: Decimal, funded_by: str | None) -> tuple[Decimal, D
     if discount <= 0:
         return Decimal("0.00"), Decimal("0.00")
     return (Decimal("0.00"), discount) if funded_by == "platform" else (discount, Decimal("0.00"))
+
+
+async def _line_sku(db, item: dict) -> dict | None:
+    """The SKU an order line took stock from (None for made-to-order products)."""
+    if item.get("sku_id"):
+        rows = await db.from_("product_skus").eq("id", item["sku_id"]).select("id,sku_code")
+        return rows[0] if rows else None
+    option_ids = [sv["option_id"] for sv in (item.get("selected_variants") or []) if isinstance(sv, dict) and sv.get("option_id")]
+    return await inventory.find_sku_for_options(db, item["product_id"], option_ids)
 
 
 def _parse_delivery(body: dict) -> tuple[str, tuple[float, float] | None]:

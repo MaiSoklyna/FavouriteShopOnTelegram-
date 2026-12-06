@@ -118,7 +118,7 @@ def env(monkeypatch):
     async def noop(*a, **k):
         return None
 
-    async def release(db_, items):
+    async def release(db_, items, order_id=None):
         side["released"].append(len(items))
 
     async def status_notice(db_, order_id, status, **k):

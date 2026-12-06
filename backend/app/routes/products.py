@@ -34,7 +34,7 @@ from app.models.product import (
 )
 from pydantic import BaseModel, Field
 
-from app.services import attributes, audit, category_bulk, order_expiry, shop_setup
+from app.services import attributes, audit, category_bulk, inventory, option_groups, order_expiry, shop_setup
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["Products"])
@@ -183,15 +183,16 @@ async def get_product(product_id: int, user: TokenClaims | None = Depends(get_op
             .order("sort_order")
             .select()
         )
+        v2 = await inventory.sku_ready(db)
         for v in variants:
-            options = await (
-                db.from_("product_variant_options")
-                .eq("variant_id", v["id"])
-                .order("sort_order")
-                .select()
-            )
-            v["options"] = options
+            q = db.from_("product_variant_options").eq("variant_id", v["id"])
+            if v2:
+                q = q.neq("status", "retired")      # deleted options are gone for customers and for the form
+            v["options"] = await q.order("sort_order").select()
         product["variants"] = variants
+
+        if v2:
+            await _add_stock_view(db, product, include_codes=bool(user and user.is_admin))
 
         # Product details: the template's name and the filled fields as label / value rows
         template = (await attributes.load_template(db, product["attribute_template_id"])
@@ -227,8 +228,17 @@ async def create_product(
             merchant_id = _own_merchant_id(user)
         await _check_category(db, body.category_id, merchant_id)
 
-        data = body.model_dump(exclude={"variants", "slug", "attribute_template_id", "attributes"})
+        data = body.model_dump(exclude={"variants", "slug", "attribute_template_id", "attributes",
+                                        "stock_mode", "daily_limit", "lead_time_minutes"})
         data["merchant_id"] = merchant_id
+        v2 = await inventory.sku_ready(db)
+        if v2:
+            # Food & Beverage shops sell made to order by default (nothing to count); the shop can change it
+            data["stock_mode"] = body.stock_mode or await _default_stock_mode(db, merchant_id)
+            if body.daily_limit:
+                data["daily_limit"] = body.daily_limit
+            if body.lead_time_minutes is not None:
+                data["lead_time_minutes"] = body.lead_time_minutes
         template = None
         if body.attribute_template_id or body.attributes:
             if not body.attribute_template_id:
@@ -241,7 +251,16 @@ async def create_product(
         product = rows[0] if rows else data
 
         # Create variants if provided
-        if body.variants:
+        if body.variants and v2:
+            try:
+                await option_groups.save(db, product["id"], body.variants, actor=audit_actor(user))
+            except Exception:
+                # Never leave a half-made product behind: the form shows the reason and the shop can try again
+                await db.from_("products").eq("id", product["id"]).delete()
+                raise
+        elif v2:
+            await option_groups.rpc_or_bad_request(db, "sync_product_skus", {"p_product_id": product["id"]})
+        elif body.variants:
             for vg in body.variants:
                 vg_rows = await db.from_("product_variants").insert({
                     "product_id": product["id"],
@@ -334,6 +353,9 @@ async def update_product(
             data["attributes"] = new_values
             details_log = (old_template, new_template, old_values, new_values)
 
+        if "stock" in data and await inventory.sku_ready(db):
+            await _set_plain_stock(db, existing, data.pop("stock"), user)
+
         if data:
             await db.from_("products").eq("id", product_id).update(data)
             await _log_product_update(db, user, existing, data, details_log)
@@ -425,6 +447,8 @@ async def delete_product(
 
 class ReplaceVariantsRequest(BaseModel):
     variants: list[VariantGroupCreate]
+    # Deleting an option that still has stock: the shop confirms that the stock is written off
+    write_off_stock: bool = False
 
 
 @router.put("/products/{product_id}/variants")
@@ -444,6 +468,21 @@ async def replace_product_variants(
         if not existing:
             raise NotFoundError("Product", product_id)
         _check_merchant_ownership(user, existing["merchant_id"])
+
+        if await inventory.sku_ready(db):
+            # Compare old and new: renaming keeps the SKU, deleting retires it for good (migration 043)
+            old_summary = await _group_summary(db, product_id)
+            result = await option_groups.save(
+                db, product_id, body.variants, write_off_stock=body.write_off_stock, actor=audit_actor(user),
+            )
+            new_summary = _variant_summary(body.variants)
+            if old_summary != new_summary:
+                await audit.record(
+                    db, user, merchant_id=existing["merchant_id"], action="product.variants_changed",
+                    target_type="product", target_id=product_id, target_label=existing.get("name"),
+                    old={"variants": old_summary}, new={"variants": new_summary},
+                )
+            return {"success": True, "groups": len(body.variants), **result}
 
         # Delete existing variants and their options. Options have a FK on
         # variant_id, so delete them first by looking up the variant ids.
@@ -746,6 +785,68 @@ def _own_merchant_id(user: TokenClaims) -> int:
     if not user.merchant_id:
         raise ForbiddenError("Your account is not linked to a shop")
     return user.merchant_id
+
+
+def audit_actor(user: TokenClaims) -> dict:
+    """Who is changing stock, for the stock history: {"type": "owner"|"manager"|"staff"|"admin", "id": ...}."""
+    kind = "admin" if user.is_super_admin else (getattr(user, "shop_role", None) or "owner")
+    try:
+        ident = int(user.sub)
+    except (TypeError, ValueError):
+        ident = None
+    return {"type": kind, "id": ident}
+
+
+async def _default_stock_mode(db, merchant_id: int) -> str:
+    shop = await db.from_("merchants").eq("id", merchant_id).select_one("shop_category_id")
+    if shop and shop.get("shop_category_id"):
+        cat = await db.from_("shop_categories").eq("id", shop["shop_category_id"]).select_one("name")
+        if cat and cat.get("name") == "Food & Beverage":
+            return "made_to_order"
+    return "stocked"
+
+
+async def _group_summary(db, product_id: int) -> list[dict]:
+    groups = await db.from_("product_variants").eq("product_id", product_id).order("sort_order").select("id,group_name")
+    out = []
+    for g in groups:
+        opts = await (
+            db.from_("product_variant_options").eq("variant_id", g["id"]).neq("status", "retired")
+            .order("sort_order").select("label")
+        )
+        out.append({"group": g.get("group_name"), "options": [o.get("label") for o in opts]})
+    return out
+
+
+async def _set_plain_stock(db, product: dict, new_count: int, user: TokenClaims) -> None:
+    """The product form's single "stock" number. With SKUs it means: the stock of the product's one SKU."""
+    if product.get("stock_mode") == "made_to_order":
+        return                                           # nothing is counted
+    skus = await db.from_("product_skus").eq("product_id", product["id"]).neq("status", "retired").select("id,option_key")
+    if len(skus) != 1 or skus[0]["option_key"]:
+        raise BadRequestError("This product has options. Set the stock of each option in the stock table.")
+    actor = audit_actor(user)
+    await option_groups.rpc_or_bad_request(db, "adjust_stock", {
+        "p_sku_id": skus[0]["id"], "p_new_count": new_count, "p_reason": "correction",
+        "p_actor_type": actor["type"], "p_actor_id": actor["id"], "p_note": "Changed in the product form",
+    })
+
+
+async def _add_stock_view(db, product: dict, *, include_codes: bool) -> None:
+    """Adds `skus` (and today's made-to-order count) to a product response."""
+    if product.get("stock_mode") == "made_to_order":
+        row = await (
+            db.from_("product_daily_sales").eq("product_id", product["id"]).eq("day", inventory.cambodia_today())
+            .select_one("quantity")
+        )
+        product["sold_today"] = (row or {}).get("quantity", 0)
+        product["skus"] = []
+        return
+    cols = "id,option_key,status,stock" + (",sku_code" if include_codes else "")
+    rows = await db.from_("product_skus").eq("product_id", product["id"]).neq("status", "retired").select(cols)
+    for r in rows:
+        r["option_ids"] = [int(x) for x in (r.get("option_key") or "").split(",") if x]
+    product["skus"] = rows
 
 
 def _check_merchant_ownership(user: TokenClaims, resource_merchant_id: int | None) -> None:

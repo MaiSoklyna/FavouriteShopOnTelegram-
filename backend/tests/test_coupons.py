@@ -399,11 +399,11 @@ def shop(monkeypatch, db):
                 "discount": D("2.40") if promo else D("0"), "delivery_fee": D("0"), "total": total, "distance_km": None,
                 "discount_funded_by": "shop" if promo else None, "shop_open": True, "min_order": None}
 
-    async def reserve(db_, items):
+    async def reserve(db_, items, order_ref=None):
         if state["stock_fails"]:
             raise BadRequestError("Mug just sold out")
 
-    async def release(db_, items): state["released"] += 1
+    async def release(db_, items, order_id=None): state["released"] += 1
 
     async def db_user(db_, user): return {"id": 1, "telegram_id": 111, "first_name": "Mai"}
 

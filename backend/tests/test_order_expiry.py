@@ -97,7 +97,7 @@ def spy(monkeypatch):
     """Record the side effects of expiring an order instead of performing them."""
     calls = {"released": [], "coupons": [], "audit": [], "notify": []}
 
-    async def release_stock(db, items):
+    async def release_stock(db, items, order_id=None):
         calls["released"].append([dict(i) for i in items])
 
     async def release_for_order(db, order_id):
