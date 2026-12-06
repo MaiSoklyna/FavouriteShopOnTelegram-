@@ -52,12 +52,13 @@ BEGIN
     RAISE EXCEPTION 'A4 FAILED: Lip Oil SKU stock is not 4/4/4';
   END IF;
 
-  -- A5 shirt (Free size x 4 colours): one SKU per colour, exact counts, total 6
+  -- A5 shirt: options add up to 6 but the old product number was 2 (4 were sold on lines without options):
+  --    never create stock out of nothing -> all 4 SKUs at 0, stock take required
   SELECT count(*), sum(stock) INTO n, s FROM product_skus WHERE product_id = 30;
-  IF n <> 4 OR s <> 6 THEN RAISE EXCEPTION 'A5 FAILED: shirt has % SKUs / % stock (expected 4 / 6)', n, s; END IF;
-  IF (SELECT stock FROM product_skus WHERE product_id = 30 AND option_key = '7,8') <> 2 THEN
-    RAISE EXCEPTION 'A5 FAILED: shirt Red should have 2';
-  END IF;
+  IF n <> 4 OR s <> 0 THEN RAISE EXCEPTION 'A5 FAILED: shirt has % SKUs / % stock (expected 4 / 0)', n, s; END IF;
+  IF (SELECT stock FROM products WHERE id = 30) <> 0 THEN RAISE EXCEPTION 'A5 FAILED: shirt product total'; END IF;
+  -- A5b Lip Oil: options 12 <= old product number 25 -> seeded 4/4/4, total 12
+  IF (SELECT stock FROM products WHERE id = 20) <> 12 THEN RAISE EXCEPTION 'A5b FAILED: Lip Oil total is not 12'; END IF;
 
   -- A6 T-shirt 6 x 4 = 24 SKUs at 0, Apple Watch 2 x 2 = 4 SKUs at 0, products total 0
   SELECT count(*), sum(stock) INTO n, s FROM product_skus WHERE product_id = 31;

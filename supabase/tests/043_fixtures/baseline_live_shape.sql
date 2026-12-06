@@ -76,8 +76,8 @@ INSERT INTO products (id, name, merchant_id, base_price, stock) OVERRIDING SYSTE
   (1, 'Chocolate cake', 1, 20, 20), (2, 'Matcha Cake', 1, 22, 15),
   (3, 'Mini Mother''s Day Cake', 1, 9, 8),
   (10, 'COSRX Snail Essence', 2, 18, 7), (11, 'Anua Toner', 2, 22, 12), (12, 'Plain zero stock', 2, 5, 0),
-  (20, 'Phka Lip Oil', 3, 8, 12),
-  (30, 'shirt', 4, 15, 6), (31, 'T-shirt', 4, 12, 10),
+  (20, 'Phka Lip Oil', 3, 8, 25),
+  (30, 'shirt', 4, 15, 2), (31, 'T-shirt', 4, 12, 10),
   (40, 'Apple Watch', 5, 399, 15), (41, 'Gaming Keyboard and Mouse Combo', 5, 40, 12);
 
 -- Mini Mother's Day Cake: stock per colour (the "made to order" problem)

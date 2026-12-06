@@ -595,34 +595,46 @@ UPDATE product_variants v
 -- 5c. SKUs for every stocked product.
 --     * no options: one SKU with today's stock (sync_product_skus seeds it)
 --     * exactly one real group (groups with a single option, like "Free size", do not count):
---       the SKU takes that option's stock
---     * two or more real groups (T-shirt, Apple Watch): SKUs start at 0, the owner enters real counts
+--       each SKU takes its option's stock, BUT ONLY IF the sum of those SKUs is at most the product's old
+--       stock number ("never create stock out of nothing", decision 2026-12-06). The old checkout subtracted
+--       an order line placed without options from the product number only, so the option counts can be
+--       higher than what is really left. If they are higher, every SKU starts at 0 and the product needs a stock take.
+--     * two or more real groups (T-shirt, Apple Watch): SKUs start at 0, a stock take is needed
+--     Overselling is a bigger risk than showing a product as sold out for a while.
 DO $$
-DECLARE r record; s record; v_real integer; v_stock integer; v_ids integer[];
+DECLARE r record; sk record; v_real integer; v_sum integer; v_old integer;
 BEGIN
-  FOR r IN SELECT id FROM products WHERE stock_mode = 'stocked' ORDER BY id LOOP
+  FOR r IN SELECT id, stock FROM products WHERE stock_mode = 'stocked' ORDER BY id LOOP
     PERFORM sync_product_skus(r.id);
 
     SELECT count(*) INTO v_real FROM product_variants v
      WHERE v.product_id = r.id AND v.kind = 'variant'
        AND (SELECT count(*) FROM product_variant_options o WHERE o.variant_id = v.id AND o.status <> 'retired') > 1;
+    CONTINUE WHEN v_real > 1;                                   -- stock take needed (SKUs stay at 0)
 
-    FOR s IN SELECT * FROM product_skus WHERE product_id = r.id AND option_key <> '' AND stock = 0 LOOP
-      v_stock := 0;
-      IF v_real <= 1 THEN
-        -- the option of the one real group (or, if every group has one option, the lowest of them)
-        SELECT min(o.stock_adjust) INTO v_stock
-          FROM unnest(string_to_array(s.option_key, ',')) AS k(oid)
-          JOIN product_variant_options o ON o.id = k.oid::integer
-          JOIN product_variants g ON g.id = o.variant_id
-         WHERE v_real = 0 OR (SELECT count(*) FROM product_variant_options x WHERE x.variant_id = g.id AND x.status <> 'retired') > 1;
-        v_stock := GREATEST(COALESCE(v_stock, 0), 0);
-      END IF;
-      IF v_stock > 0 THEN
-        UPDATE product_skus SET stock = v_stock WHERE id = s.id;
-        INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, stock_after, reason, note)
-        VALUES (s.id, s.sku_code, s.product_id, s.merchant_id, v_stock, v_stock, 'opening_balance', 'Starting stock from the options');
-      END IF;
+    -- what each SKU would get from its options
+    CREATE TEMP TABLE IF NOT EXISTS _seed (sku_id uuid, seed integer) ON COMMIT DROP;
+    TRUNCATE _seed;
+    INSERT INTO _seed
+    SELECT s.id, GREATEST(COALESCE((
+             SELECT min(o.stock_adjust)
+               FROM unnest(string_to_array(s.option_key, ',')) AS k(oid)
+               JOIN product_variant_options o ON o.id = k.oid::integer
+               JOIN product_variants g ON g.id = o.variant_id
+              WHERE v_real = 0
+                 OR (SELECT count(*) FROM product_variant_options x WHERE x.variant_id = g.id AND x.status <> 'retired') > 1), 0), 0)
+      FROM product_skus s
+     WHERE s.product_id = r.id AND s.option_key <> '' AND s.stock = 0;
+
+    SELECT COALESCE(sum(seed), 0) INTO v_sum FROM _seed;
+    v_old := GREATEST(r.stock, 0);
+    CONTINUE WHEN v_sum > v_old;                                -- would create stock out of nothing: stock take needed
+
+    FOR sk IN SELECT k.sku_id, k.seed, p.sku_code, p.product_id, p.merchant_id
+               FROM _seed k JOIN product_skus p ON p.id = k.sku_id WHERE k.seed > 0 LOOP
+      UPDATE product_skus SET stock = sk.seed WHERE id = sk.sku_id;
+      INSERT INTO stock_movements (sku_id, sku_code, product_id, merchant_id, change, stock_after, reason, note)
+      VALUES (sk.sku_id, sk.sku_code, sk.product_id, sk.merchant_id, sk.seed, sk.seed, 'opening_balance', 'Starting stock from the options');
     END LOOP;
   END LOOP;
 END $$;
@@ -799,16 +811,22 @@ BEGIN
   IF bad IS NOT NULL THEN RAISE EXCEPTION '043 stopped: products.stock differs from the SKU total for %', bad; END IF;
 END $$;
 
--- The report you read after running it (also a check list for the shops)
+-- The report you read after running it (also the check list for the shops)
 SELECT p.id AS product_id, p.name, m.name AS shop, p.stock_mode,
-       o.old_stock, p.stock AS new_stock,
+       o.old_stock AS stock_before, p.stock AS stock_after,
        (SELECT count(*) FROM product_skus s WHERE s.product_id = p.id) AS skus,
+       COALESCE((SELECT max(t.total) FROM (SELECT sum(x.stock_adjust) AS total FROM product_variant_options x
+                   JOIN product_variants g ON g.id = x.variant_id
+                  WHERE g.product_id = p.id AND g.kind = 'variant' GROUP BY g.id) t), 0) AS options_total,
        CASE WHEN p.stock_mode = 'made_to_order' THEN 'made to order: the old count is no longer used'
-            WHEN o.had_options AND p.stock = 0 AND o.old_stock > 0 THEN 'owner must enter the real counts'
-            WHEN p.stock <> o.old_stock THEN 'total differs (options had a different total)'
-            ELSE 'same' END AS note
+            WHEN o.had_options AND p.stock = 0 AND o.old_stock > 0 THEN 'SKUs at 0: option counts are missing, inconsistent or higher than the old product stock'
+            WHEN p.stock <> o.old_stock THEN 'total differs: options added up to less than the old product number'
+            ELSE 'same' END AS reason,
+       CASE WHEN p.stock_mode = 'made_to_order' THEN 'none'
+            WHEN o.had_options AND p.stock = 0 AND o.old_stock > 0 THEN 'STOCK TAKE REQUIRED'
+            ELSE 'none' END AS action
   FROM products p JOIN merchants m ON m.id = p.merchant_id JOIN _old_totals o ON o.product_id = p.id
- ORDER BY p.merchant_id, p.id;
+ ORDER BY (CASE WHEN o.had_options AND p.stock = 0 AND o.old_stock > 0 AND p.stock_mode = 'stocked' THEN 0 ELSE 1 END), p.merchant_id, p.id;
 
 COMMIT;
 
