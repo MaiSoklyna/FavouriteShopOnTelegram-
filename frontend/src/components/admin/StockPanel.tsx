@@ -90,26 +90,26 @@ export function InventoryPanel({ productId, onChanged, onOpenAdvanced }: Props) 
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
         <div>
           <p style={{ fontSize: 14, fontWeight: 700, color: "var(--text)" }}>{mto ? "Made to order" : "Stock"}</p>
-          <p style={{ fontSize: 12, color: "var(--text-muted)" }}>
-            {mto ? "Nothing is counted." : `${inStock} in stock${live.length > 1 ? ` across ${live.length} combinations` : ""}.`}
-          </p>
+          {!mto && <p style={{ fontSize: 12, color: "var(--text-muted)" }}>{`${inStock} in stock${live.length > 1 ? ` across ${live.length} combinations` : ""}.`}</p>}
         </div>
-        <div style={{ display: "flex", gap: 4 }}>
-          {(["stock", "history"] as const).map(t => (
-            <button key={t} type="button" onClick={() => setTab(t)} className={tab === t ? "btn-primary" : "btn-outline"} style={{ fontSize: 12, padding: "4px 12px" }}>
-              {t === "stock" ? (mto ? "Today" : "Stock") : "History"}
-            </button>
-          ))}
-        </div>
+        {!mto && (
+          <div style={{ display: "flex", gap: 4 }}>
+            {(["stock", "history"] as const).map(t => (
+              <button key={t} type="button" onClick={() => setTab(t)} className={tab === t ? "btn-primary" : "btn-outline"} style={{ fontSize: 12, padding: "4px 12px" }}>
+                {t === "stock" ? "Stock" : "History"}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {error && <p role="alert" style={{ fontSize: 12, color: "var(--danger)", marginTop: 8 }} data-testid="stock-error">{error}</p>}
       {msg && <p style={{ fontSize: 12, color: "var(--success)", marginTop: 8 }}>{msg}</p>}
 
-      {tab === "history" ? <History productId={productId} skus={view.skus} /> : mto ? (
+      {mto ? (
         <div style={{ display: "grid", gap: 12, marginTop: 12 }} data-testid="mto-panel">
           <p style={{ fontSize: 13 }}>
-            <b>{view.sold_today ?? 0}</b> sold today{view.daily_limit ? <> of <b>{view.daily_limit}</b></> : ""}
+            <b>{view.sold_today ?? 0}</b> sold today{view.daily_limit ? <> of <b>{view.daily_limit}</b></> : <span style={{ color: "var(--text-muted)" }}> · no daily limit</span>}
             {view.daily_limit && (view.sold_today ?? 0) >= view.daily_limit && <span style={{ color: "var(--danger)", fontWeight: 600 }}> · fully booked</span>}
           </p>
           <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, cursor: "pointer" }}>
@@ -120,9 +120,9 @@ export function InventoryPanel({ productId, onChanged, onOpenAdvanced }: Props) 
             </span>
             Sold out today <span style={{ fontSize: 11, color: "var(--text-muted)" }}>(back on sale tomorrow)</span>
           </label>
-          {onOpenAdvanced && <button type="button" onClick={onOpenAdvanced} style={linkBtn}>More in Advanced (daily limit, order ahead)</button>}
+          {onOpenAdvanced && <button type="button" onClick={onOpenAdvanced} style={{ ...linkBtn, justifySelf: "start" }}>More in Advanced (daily limit, order ahead)</button>}
         </div>
-      ) : (
+      ) : tab === "history" ? <History productId={productId} skus={view.skus} /> : (
         <>
           <StockGrid productId={productId} productName={view.name} groups={groups} skus={view.skus} threshold={view.low_stock_threshold}
             onChanged={async () => { await load(); onChanged?.(); }} />
@@ -204,7 +204,8 @@ export function AdvancedPanel({ productId, onChanged }: Props) {
   return (
     <div style={{ display: "grid", gap: 18 }} data-testid="advanced-panel">
       {error && <p role="alert" style={{ fontSize: 12, color: "var(--danger)" }} data-testid="stock-error">{error}</p>}
-      {msg && <p style={{ fontSize: 12, color: "var(--success)" }}>{msg}</p>}
+      {msg && <p role="status" style={{ fontSize: 12, color: "var(--success)" }}>{msg}</p>}
+      <p style={{ ...muted, margin: 0 }}>These settings save as you change them. The Save button is only for the product's details, price and options.</p>
 
       <section>
         <h4 style={h4}>Stock counting</h4>

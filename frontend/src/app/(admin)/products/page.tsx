@@ -52,12 +52,26 @@ export default function ProductsPage() {
   const [origStock, setOrigStock] = useState(0);
   const [panelKey, setPanelKey] = useState(0);
   const [tab, setTab] = useState<"details" | "variants" | "inventory" | "advanced">("details");
+  // What the product's own settings looked like when loaded: the footer's Save button appears only when they differ
+  const [snapshot, setSnapshot] = useState<string | null>(null);
+  const [snapNow, setSnapNow] = useState(false);
   // Product details (attribute templates): all templates for the list's completeness column,
   // the shop's own templates for the form, and the product's chosen template and values
   const [allTemplates, setAllTemplates] = useState<AttributeTemplate[]>([]);
   const [shopTemplates, setShopTemplates] = useState<AttributeTemplate[]>([]);
   const [details, setDetails] = useState<{ templateId: number; values: Record<string, AttributeValue>; hadTemplate: boolean }>({ templateId: 0, values: {}, hadTemplate: false });
   const fileRef = useRef<HTMLInputElement>(null);
+  const snapOf = () => JSON.stringify({ form, variants, details, stockMode, files: files.length });
+  useEffect(() => { if (snapNow) { setSnapshot(snapOf()); setSnapNow(false); } /* eslint-disable-next-line react-hooks/exhaustive-deps */ }, [snapNow]);
+  // A new product always has something to create; a saved one only when its own settings changed
+  // While the product window is open the page behind it must not scroll (on a phone that would pan sideways behind the window)
+  useEffect(() => {
+    if (!modal) return;
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => { document.body.style.overflow = prev; };
+  }, [modal]);
+  const productDirty = !editId || (snapshot !== null && snapOf() !== snapshot);
 
   const flash = (msg: string, ok = true) => { setToast({ show: true, msg, ok }); setTimeout(() => setToast(t => ({ ...t, show: false })), 3000); };
 
@@ -155,8 +169,44 @@ export default function ProductsPage() {
     setEditId(null); setForm({ ...EMPTY_FORM, merchant_id: isSuperAdmin ? filterShop : 0 });
     setFiles([]); setPreviews([]); setVariants([]); setDetails({ templateId: 0, values: {}, hadTemplate: false });
     setStockMode("stocked"); setDailyLimit(""); setLeadValue(""); setLeadUnit("hours"); setSkus([]); setWriteOff(false); setOrigStock(0);
-    setTab("details");
+    setTab("details"); setSnapshot(null);
     setModal(true);
+  }
+
+  /** The saved variant groups of a product, as the options editor holds them */
+  function mapGroups(full: { variants?: any[] }): VariantGroup[] {
+    return (full.variants || []).map((v: any) => ({
+      id: v.id,
+      group_name: v.group_name,
+      type: v.type,
+      sort_order: v.sort_order || 0,
+      kind: v.kind || "variant",
+      selection: v.selection || "single",
+      required: v.required ?? true,
+      min_select: v.min_select ?? null,
+      max_select: v.max_select ?? null,
+      max_length: v.max_length ?? null,
+      options: (v.options || []).filter((o: any) => o.status !== "retired").map((o: any) => ({
+        id: o.id,
+        label: o.label,
+        hex_color: o.hex_color || null,
+        price_adjust: Number(o.price_adjust) || 0,
+        stock_adjust: Number(o.stock_adjust) || 0,
+        is_popular: !!o.is_popular,
+        sort_order: o.sort_order || 0,
+        status: o.status === "paused" ? "paused" : "active",
+        lead_time_minutes: o.lead_time_minutes ?? null,
+      })),
+    }));
+  }
+
+  /** After the product was saved: show what the server now has (new combinations, new option ids) */
+  async function refreshProduct(id: number) {
+    try {
+      const full = await api.get<Product & { variants?: any[] }>(`/products/${id}`);
+      if (full.stock_mode !== undefined) { setStockReady(true); setStockMode(full.stock_mode!); setSkus(full.skus || []); }
+      setVariants(mapGroups(full)); setWriteOff(false); setFiles([]); setPanelKey(k => k + 1); setSnapNow(true);
+    } catch { /* keep what is shown */ }
   }
 
   async function openEdit(p: Product) {
@@ -164,7 +214,7 @@ export default function ProductsPage() {
     setPreviews(p.primary_image ? [p.primary_image] : []); setFiles([]); setVariants([]);
     setSkus([]); setWriteOff(false); setOrigStock(p.stock); setPanelKey(k => k + 1);
     setDetails({ templateId: p.attribute_template_id || 0, values: { ...(p.attributes || {}) }, hadTemplate: !!p.attribute_template_id });
-    setTab("details");
+    setTab("details"); setSnapshot(null);
     setModal(true);
 
     // Fetch full product with variants
@@ -172,31 +222,10 @@ export default function ProductsPage() {
       const full = await api.get<Product & { variants?: any[] }>(`/products/${p.id}`);
       const ready = full.stock_mode !== undefined;
       if (ready) { setStockReady(true); setStockMode(full.stock_mode!); setSkus(full.skus || []); }
-      const groups: VariantGroup[] = (full.variants || []).map((v: any) => ({
-        id: v.id,
-        group_name: v.group_name,
-        type: v.type,
-        sort_order: v.sort_order || 0,
-        kind: v.kind || "variant",
-        selection: v.selection || "single",
-        required: v.required ?? true,
-        min_select: v.min_select ?? null,
-        max_select: v.max_select ?? null,
-        max_length: v.max_length ?? null,
-        options: (v.options || []).filter((o: any) => o.status !== "retired").map((o: any) => ({
-          id: o.id,
-          label: o.label,
-          hex_color: o.hex_color || null,
-          price_adjust: Number(o.price_adjust) || 0,
-          stock_adjust: Number(o.stock_adjust) || 0,
-          is_popular: !!o.is_popular,
-          sort_order: o.sort_order || 0,
-          status: o.status === "paused" ? "paused" : "active",
-          lead_time_minutes: o.lead_time_minutes ?? null,
-        })),
-      }));
+      const groups = mapGroups(full);
       setVariants(groups);
     } catch { /* ignore — keep empty */ }
+    setSnapNow(true);
   }
 
   function handleFiles(e: React.ChangeEvent<HTMLInputElement>) {
@@ -252,7 +281,9 @@ export default function ProductsPage() {
         const fd = new FormData(); fd.append("file", files[i]); fd.append("product_id", String(productId)); fd.append("is_primary", i === 0 ? "true" : "false");
         await api.upload(`/products/${productId}/images`, fd);
       }
-      flash(editId ? "Updated!" : "Created!"); setModal(false); load();
+      if (editId) {
+        flash("Product changes saved"); load(); await refreshProduct(editId);
+      } else { flash("Created!"); setModal(false); load(); }
     } catch (e: any) { flash(errText(e, "Error saving"), false); }
     setSaving(false);
   }
@@ -436,7 +467,7 @@ export default function ProductsPage() {
                 {stockReady && editId && (
                   <>
                     <InventoryPanel key={panelKey} productId={editId} onChanged={load} onOpenAdvanced={() => setTab("advanced")} />
-                    {(variants.some(g => g.id == null) || writeOff) && <p style={{ fontSize: 11, color: "var(--text-muted)" }}>Changes to variants apply when you press Update.</p>}
+                    {(variants.some(g => g.id == null) || writeOff) && <p style={{ fontSize: 12, color: "var(--warning, #b45309)", fontWeight: 600 }}>You changed the variants. The new combinations appear here after you press “Save product changes”.</p>}
                   </>
                 )}
                 {stockReady && !editId && (
@@ -475,9 +506,21 @@ export default function ProductsPage() {
                 <div style={{ maxWidth: 260 }}><label style={labelS}>Your own product code (optional)</label><input className="admin-input" value={form.sku} onChange={e => setForm({ ...form, sku: e.target.value })} /></div>
               </>)}
             </div>
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 20 }}>
-              <button className="btn-outline" onClick={() => setModal(false)}>Cancel</button>
-              <button className="btn-primary" onClick={save} disabled={saving}>{saving ? "Saving..." : editId ? "Update" : "Create"}</button>
+            <div data-testid="modal-footer" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, marginTop: 20, flexWrap: "wrap" }}>
+              <div style={{ fontSize: 12, color: "var(--text-muted)", minWidth: 0 }}>
+                {editId && stockReady && tab === "inventory" && <p data-testid="stock-saves-note">Stock saves on its own.</p>}
+                {editId && productDirty && <p data-testid="unsaved-note" style={{ color: "var(--warning, #b45309)", fontWeight: 600 }}>Unsaved product changes</p>}
+              </div>
+              <div style={{ display: "flex", gap: 8 }}>
+                {editId && stockReady && tab === "inventory" && !productDirty
+                  ? <button className="btn-outline" data-testid="close-modal" onClick={() => setModal(false)}>Close</button>
+                  : <button className="btn-outline" data-testid="cancel-modal" onClick={() => setModal(false)}>{editId && stockReady && tab === "inventory" ? "Close without saving" : "Cancel"}</button>}
+                {(!editId || tab !== "inventory" || productDirty || !stockReady) && (
+                  <button className="btn-primary" data-testid="save-product" onClick={save} disabled={saving} title={editId ? "Saves the product's details, price, photos and options. Stock numbers save on their own." : undefined}>
+                    {saving ? "Saving..." : editId ? "Save product changes" : "Create product"}
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
