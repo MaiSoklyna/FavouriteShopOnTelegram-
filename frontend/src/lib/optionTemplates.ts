@@ -83,6 +83,7 @@ export const CHOICE_TEMPLATES: Record<ShopKind | "custom", ChoiceTemplate[]> = {
     { id: "ice", menu: "Ice level", group: "Ice level", selection: "single", required: true, options: [{ label: "Less" }, { label: "Normal" }, { label: "Extra" }] },
     { id: "sugar", menu: "Sugar level", group: "Sugar level", selection: "single", required: true, options: [{ label: "0%" }, { label: "25%" }, { label: "50%" }, { label: "75%" }, { label: "100%" }] },
     { id: "hotice", menu: "Hot or iced", group: "Hot or iced", selection: "single", required: true, options: [{ label: "Hot" }, { label: "Iced", price: 0.25 }] },
+    { id: "portion-c", menu: "Portion size", group: "Portion", selection: "single", required: true, options: [{ label: "Small" }, { label: "Medium", price: 1 }, { label: "Large", price: 2 }] },
     { id: "drink-size", menu: "Drink size", group: "Size", selection: "single", required: true, options: [{ label: "Small" }, { label: "Medium", price: 0.5 }, { label: "Large", price: 1 }] },
   ],
   electronics: [GIFT],
@@ -93,3 +94,33 @@ export const CHOICE_TEMPLATES: Record<ShopKind | "custom", ChoiceTemplate[]> = {
     { id: "note", menu: "Note for the maker (text)", group: "Note for the maker", selection: "text", required: false, max_length: 120 },
   ],
 };
+
+
+// ── Recommended first, everything else behind "Browse all templates" ─────────────────────────
+// A shop usually needs 3-5 common options. These lists decide what the "+ Add" menus show first, in this order.
+// "swatch" is the colour picker (named Shade, Finish ... by COLOUR_NAME).
+
+export const RECOMMENDED_VARIANTS: Record<ShopKind, string[]> = {
+  fashion: ["letters", "swatch", "waist", "shoes-w", "free"],      // Size, Color, Waist, Shoes size, Free size
+  beauty: ["swatch", "ml", "g"],                                   // Shade, Volume, Weight
+  electronics: ["storage", "ram", "swatch", "region", "connector"],// Storage, Memory, Color, Region, Connector
+  home: ["swatch", "sml", "bed"],
+  food: [],                                                        // food is made to order: choices, not counted variants
+};
+/** Shown when the shop's kind is not known (e.g. a super admin before choosing a shop) */
+export const COMMON_VARIANTS = ["swatch", "letters", "ml", "storage"];
+
+export const RECOMMENDED_CHOICES: Record<ShopKind | "custom", string[]> = {
+  food: ["cake-size", "flavour", "message", "decor", "toppings", "portion-c", "hotice", "sugar", "ice", "drink-size"],
+  fashion: ["gift"],
+  beauty: ["gift"],
+  electronics: ["gift"],
+  home: ["gift", "custom-size"],
+  custom: ["engraving", "print", "note"],
+};
+export const COMMON_CHOICES = ["gift", "engraving", "message"];
+
+const ALL_VARIANT_PRESETS: VariantPreset[] = Object.values(VARIANT_PRESETS).flat();
+const ALL_CHOICE_TEMPLATES: ChoiceTemplate[] = Object.values(CHOICE_TEMPLATES).flat();
+export const variantPresetById = (id: string) => ALL_VARIANT_PRESETS.find(p => p.id === id);
+export const choiceTemplateById = (id: string) => ALL_CHOICE_TEMPLATES.find(t => t.id === id);

@@ -26,7 +26,8 @@ import {
   combinations, tooManyCombinations,
 } from "@/lib/stock";
 import {
-  CHOICE_TEMPLATES, COLOUR_NAME, KIND_LABEL, VARIANT_PRESETS,
+  CHOICE_TEMPLATES, COLOUR_NAME, COMMON_CHOICES, COMMON_VARIANTS, KIND_LABEL, RECOMMENDED_CHOICES, RECOMMENDED_VARIANTS,
+  VARIANT_PRESETS, choiceTemplateById, variantPresetById,
   type ChoiceTemplate, type ShopKind, type VariantPreset,
 } from "@/lib/optionTemplates";
 
@@ -244,28 +245,53 @@ export function VariantsEditor({ value, onChange, kind, madeToOrder, skus, onWri
   }
 
   const kinds = kind ? [kind] : KINDS;
-  /** Menu of variant presets for a group or a new group */
-  const presetItems = (run: (p: VariantPreset) => void): MenuItem[] =>
-    kinds.flatMap(k => [...(kinds.length > 1 ? [{ section: KIND_LABEL[k] } as MenuItem] : []),
-      ...VARIANT_PRESETS[k].map<MenuItem>(p => ({ label: p.menu, onSelect: () => run(p) }))]);
+  // What this shop sees first (3-5 usual options); the rest of the library sits behind "Browse all templates".
+  const recVariantIds = kind ? RECOMMENDED_VARIANTS[kind] : COMMON_VARIANTS;
+  const recVariants = recVariantIds.filter(id => id !== "swatch").map(variantPresetById).filter((p): p is VariantPreset => !!p);
+  const otherVariants = (run: (p: VariantPreset) => void): MenuItem[] =>
+    kinds.flatMap(k => {
+      const rest = VARIANT_PRESETS[k].filter(p => !recVariantIds.includes(p.id));
+      return rest.length ? [...(kinds.length > 1 ? [{ section: KIND_LABEL[k] } as MenuItem] : []),
+        ...rest.map<MenuItem>(p => ({ label: p.menu, onSelect: () => run(p) }))] : [];
+    });
+  /** "+ From a list" on a group: the usual presets first, the rest behind Browse all templates */
+  const presetItems = (run: (p: VariantPreset) => void): { items: MenuItem[]; more: MenuItem[] } => ({
+    items: recVariants.map<MenuItem>(p => ({ label: p.menu, onSelect: () => run(p) })),
+    more: otherVariants(run),
+  });
 
-  const addVariantItems: MenuItem[] = [
-    { section: "Swatches" },
-    { label: `${kind ? COLOUR_NAME[kind] : "Color"} (pick colours)`, onSelect: () => addVariantGroup("color") },
-    ...presetItems(p => addVariantGroup(p)),
-    { section: "Other" },
-    { label: "Something else (type your own)", onSelect: () => addVariantGroup("custom") },
-  ];
+  const addVariantMenu = {
+    items: [
+      ...(recVariantIds.length ? [{ section: "Recommended for your shop" } as MenuItem] : []),
+      // in the order the shop type expects (e.g. Size, Color, Waist ...)
+      ...recVariantIds.flatMap<MenuItem>(id => {
+        if (id === "swatch") return [{ label: `${kind ? COLOUR_NAME[kind] : "Color"} (pick colours)`, onSelect: () => addVariantGroup("color") }];
+        const p = variantPresetById(id);
+        return p ? [{ label: p.menu, onSelect: () => addVariantGroup(p) }] : [];
+      }),
+      { section: "Other" } as MenuItem,
+      { label: "Something else (type your own)", onSelect: () => addVariantGroup("custom") } as MenuItem,
+    ],
+    more: otherVariants(p => addVariantGroup(p)),
+  };
 
   const choiceKinds: (ShopKind | "custom")[] = kind ? [kind, "custom"] : [...KINDS, "custom"];
-  const addChoiceItems: MenuItem[] = [
-    { section: "Start from scratch" },
-    { label: "Pick one", hint: "Hot or iced", onSelect: () => addChoiceGroup("single") },
-    { label: "Pick several", hint: "Toppings", onSelect: () => addChoiceGroup("multi") },
-    { label: "Type an answer", hint: "Message on the cake", onSelect: () => addChoiceGroup("text") },
-    ...choiceKinds.flatMap(k => [{ section: KIND_LABEL[k] } as MenuItem,
-      ...CHOICE_TEMPLATES[k].map<MenuItem>(t => ({ label: t.menu, onSelect: () => addChoiceTemplate(t) }))]),
-  ];
+  const recChoiceIds = kind ? RECOMMENDED_CHOICES[kind] : COMMON_CHOICES;
+  const recChoices = recChoiceIds.map(choiceTemplateById).filter((c): c is ChoiceTemplate => !!c);
+  const addChoiceMenu = {
+    items: [
+      ...(recChoices.length ? [{ section: "Recommended for your shop" } as MenuItem,
+        ...recChoices.map<MenuItem>(c => ({ label: c.menu, onSelect: () => addChoiceTemplate(c) }))] : []),
+      { section: "Start from scratch" } as MenuItem,
+      { label: "Pick one", hint: "Hot or iced", onSelect: () => addChoiceGroup("single") } as MenuItem,
+      { label: "Pick several", hint: "Toppings", onSelect: () => addChoiceGroup("multi") } as MenuItem,
+      { label: "Type an answer", hint: "Message on the cake", onSelect: () => addChoiceGroup("text") } as MenuItem,
+    ],
+    more: choiceKinds.flatMap(k => {
+      const rest = CHOICE_TEMPLATES[k].filter(c => !recChoiceIds.includes(c.id));
+      return rest.length ? [{ section: KIND_LABEL[k] } as MenuItem, ...rest.map<MenuItem>(c => ({ label: c.menu, onSelect: () => addChoiceTemplate(c) }))] : [];
+    }),
+  };
 
   const counterColor = total > MAX_COMBINATIONS ? "var(--danger)" : total >= WARN_COMBINATIONS ? "var(--warning, #f59e0b)" : "var(--text-muted)";
 
@@ -302,7 +328,7 @@ export function VariantsEditor({ value, onChange, kind, madeToOrder, skus, onWri
                 <div style={groupHead}>
                   <input className="admin-input" aria-label="Group name" value={g.group_name} maxLength={30}
                     onChange={e => setGroup(gi, { group_name: e.target.value })} style={{ width: 190, fontSize: 13, fontWeight: 700, padding: "4px 8px" }} />
-                  {!isColor && <Menu label="Add from a list" className="btn-outline" style={{ fontSize: 12, padding: "4px 10px" }} items={presetItems(p => applyPreset(gi, p))}>+ From a list</Menu>}
+                  {!isColor && <Menu label="Add from a list" className="btn-outline" style={{ fontSize: 12, padding: "4px 10px" }} items={presetItems(p => applyPreset(gi, p)).items} more={presetItems(p => applyPreset(gi, p)).more}>+ From a list</Menu>}
                   <span style={{ flex: 1 }} />
                   <Menu label="Group actions" testId="group-menu" items={[
                     { label: "Make it a choice", hint: "No stock of its own", onSelect: () => changeKind(gi) },
@@ -361,7 +387,7 @@ export function VariantsEditor({ value, onChange, kind, madeToOrder, skus, onWri
           {variantIdx.length === 0 && <p style={{ ...hint, margin: "10px 0" }}>No variants: one item, one stock count.</p>}
 
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 10 }}>
-            <Menu label="Add a variant" align="left" disabled={!!groupBlock} testId="add-group" className="btn-outline" style={{ fontSize: 12, padding: "6px 12px" }} items={addVariantItems}>+ Add a variant</Menu>
+            <Menu label="Add a variant" align="left" disabled={!!groupBlock} testId="add-group" className="btn-outline" style={{ fontSize: 12, padding: "6px 12px" }} items={addVariantMenu.items} more={addVariantMenu.more}>+ Add a variant</Menu>
             {groupBlock && <span style={warnText}>{groupBlock}</span>}
           </div>
         </section>
@@ -452,7 +478,7 @@ export function VariantsEditor({ value, onChange, kind, madeToOrder, skus, onWri
         })}
 
         <div style={{ marginTop: 10 }}>
-          <Menu label="Add a choice" align="left" testId="add-choice" className="btn-outline" style={{ fontSize: 12, padding: "6px 12px" }} items={addChoiceItems}>+ Add a choice</Menu>
+          <Menu label="Add a choice" align="left" testId="add-choice" className="btn-outline" style={{ fontSize: 12, padding: "6px 12px" }} items={addChoiceMenu.items} more={addChoiceMenu.more}>+ Add a choice</Menu>
         </div>
       </section>
 

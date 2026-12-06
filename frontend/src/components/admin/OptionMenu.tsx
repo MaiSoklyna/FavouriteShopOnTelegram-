@@ -10,11 +10,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProp
 import { createPortal } from "react-dom";
 
 export type MenuItem =
-  | { label: string; hint?: string; danger?: boolean; disabled?: boolean; onSelect: () => void }
+  | { label: string; hint?: string; danger?: boolean; disabled?: boolean; keepOpen?: boolean; onSelect: () => void }
   | { section: string };
 
 interface Props {
   items: MenuItem[];
+  /** Less common entries, hidden behind a "Browse all templates" row at the end of the menu (opens in place). */
+  more?: MenuItem[];
+  moreLabel?: string;
   /** What the trigger button shows. Default: ⋮ */
   children?: ReactNode;
   label?: string;
@@ -25,10 +28,14 @@ interface Props {
   align?: "left" | "right";
 }
 
-export function Menu({ items, children, label = "More actions", className, style, disabled, testId, align = "right" }: Props) {
+export function Menu({ items: shown, more, moreLabel = "Browse all templates", children, label = "More actions", className, style, disabled, testId, align = "right" }: Props) {
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number; up: boolean } | null>(null);
   const [active, setActive] = useState(0);
+  const [expanded, setExpanded] = useState(false);
+  const items: MenuItem[] = !more?.length ? shown
+    : expanded ? [...shown, { section: "All templates" }, ...more]
+    : [...shown, { label: moreLabel, hint: `${more.length} more`, keepOpen: true, onSelect: () => setExpanded(true) }];
   const btn = useRef<HTMLButtonElement>(null);
   const list = useRef<HTMLDivElement>(null);
 
@@ -61,7 +68,7 @@ export function Menu({ items, children, label = "More actions", className, style
     return () => { document.removeEventListener("mousedown", away); document.removeEventListener("keydown", esc, true); window.removeEventListener("resize", scroll); };
   }, [open, close]);
 
-  useEffect(() => { if (open) { setActive(selectable[0] ?? 0); setTimeout(() => list.current?.focus(), 0); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (open) { setExpanded(false); setActive(selectable[0] ?? 0); setTimeout(() => list.current?.focus(), 0); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function key(e: React.KeyboardEvent) {
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -72,7 +79,7 @@ export function Menu({ items, children, label = "More actions", className, style
     } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       const it = items[active];
-      if (it && !("section" in it) && !it.disabled) { close(); it.onSelect(); }
+      if (it && !("section" in it) && !it.disabled) { if (!it.keepOpen) close(); it.onSelect(); }
     } else if (e.key === "Tab") close(false);
   }
 
@@ -95,7 +102,7 @@ export function Menu({ items, children, label = "More actions", className, style
             ? <div key={i} style={{ fontSize: 10, fontWeight: 700, textTransform: "uppercase", color: "var(--text-muted)", padding: "8px 10px 4px" }}>{it.section}</div>
             : (
               <button key={i} type="button" role="menuitem" disabled={it.disabled} tabIndex={-1}
-                onMouseEnter={() => setActive(i)} onClick={() => { close(); it.onSelect(); }}
+                onMouseEnter={() => setActive(i)} onClick={() => { if (!it.keepOpen) close(); it.onSelect(); }}
                 style={{
                   display: "block", width: "100%", textAlign: "left", background: active === i ? "var(--bg-secondary)" : "none", border: "none", cursor: it.disabled ? "default" : "pointer",
                   padding: "8px 10px", borderRadius: 6, fontSize: 13, color: it.danger ? "var(--danger)" : "var(--text)", opacity: it.disabled ? 0.45 : 1,
