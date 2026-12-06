@@ -800,7 +800,7 @@ async def _add_stock_badges(db, products: list[dict]) -> None:
     ids = [p["id"] for p in products]
     rows = await (
         db.from_("product_skus").in_("product_id", ids).eq("status", "active")
-        .select("product_id,stock,reserved_quantity,low_stock_threshold")
+        .select("id,product_id,option_key,stock,reserved_quantity,low_stock_threshold")
     )
     by_product: dict[int, list[dict]] = {}
     for r in rows:
@@ -814,6 +814,8 @@ async def _add_stock_badges(db, products: list[dict]) -> None:
         p["reserved_quantity"] = sum(s.get("reserved_quantity") or 0 for s in skus)
         states = [inventory.stock_state(s["stock"], inventory.effective_threshold(s.get("low_stock_threshold"), p.get("low_stock_threshold")))
                   for s in skus]
+        # a product with no options has exactly one item: the list can adjust it with + / - right away
+        p["sole_sku_id"] = skus[0]["id"] if len(skus) == 1 and not skus[0].get("option_key") else None
         p["low_stock_items"] = states.count("low")
         p["out_of_stock_items"] = states.count("out")
         # Out = nothing left to sell; Low = something is at or under its warning level

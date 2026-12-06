@@ -988,3 +988,16 @@ def test_an_item_can_have_its_own_warning_level(dash):
     assert sku["low_stock_threshold"] == 1
     run(inventory_route.update_sku(1, sku["id"], inventory_route.SkuUpdate(clear_low_stock_threshold=True), user=OWNER))
     assert sku["low_stock_threshold"] is None
+
+
+def test_a_plain_product_in_the_list_exposes_its_one_item_for_quick_adjusting():
+    from app.routes import products as products_route
+    db = V2Db()
+    db.add_product(1, "Mug", stock=9)
+    sku = db.add_sku(1, [], 9)
+    db.add_product(2, "Tee", stock=4)
+    db.add_sku(2, [5], 2)
+    db.add_sku(2, [6], 2)
+    rows = [db.row("products", 1), db.row("products", 2)]
+    run(products_route._add_stock_badges(db, rows))
+    assert rows[0]["sole_sku_id"] == sku["id"] and rows[1]["sole_sku_id"] is None
